@@ -1,0 +1,43 @@
+# Eltdx 1.0.0 行情插件
+
+用于在交易工作台中通过 `eltdx` 读取沪深普通 A 股实时报价、五档盘口、辅助事实（名称、分类、停牌状态、股本）及历史 K 线。需要 Python 3.12+ 和支持通用插件框架 v1 及 `app.plugin_api.market` v1 的工作台。
+
+## 安装与更新
+
+1. 停止工作台，将完整的 `eltdx` 目录放入 `<工作台>/plugins/`。主仓库不附带行情插件与 `eltdx` 依赖，需单独取得并安装。
+2. 更新时先把旧目录移出 `plugins/` 留作备份，再放入新目录。
+3. 在工作台根目录运行：
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m pip install plugins\eltdx
+   .\.venv\Scripts\python.exe -m app.plugin_api check plugins\eltdx
+   ```
+
+   插件依赖声明在本目录的 `pyproject.toml`（`eltdx>=3.3.5,<4`），该安装只向当前虚拟环境安装依赖与元数据；插件源码仍由工作台从目录加载。声明检查通过后启动工作台；该检查不会调用 `start()`，也不会导入 `eltdx` 或建立网络连接。
+
+## 配置与启用
+
+1. 在工作台的插件设置中为“行情来源”能力选用 `eltdx`，按需填写以下字段并保存：
+   - **行情地址（`endpoint`）**：可选，格式为 `主机:端口`；留空时使用 `eltdx` SDK 默认主机列表。无需凭据。
+2. 重启工作台，使插件选择与配置生效。以后更新插件或修改配置也需重启。
+
+## 协议与口径说明
+
+- 所有证券价格以元为单位、数量以股为单位（手数乘以 100）；价格为零按缺失（`None`）处理，不补零。
+- 批量快照与批量财务按每批最多 80 股分段读取，单只证券缺失逐项返回 `Problem("missing_input")`，公共传输故障整体拒绝。
+- 历史 K 线按每页最多 800 根分页读取，缺失根数抛出 `history_short`；进行中 K 线保留首页采集时点。
+- 涨跌停价按证券目录与昨收参考价推算（创业板/科创板 20%，主板 10%，新股 N/C、未股改 S、含“退”或名称未知不推算）。
+- 交易日历（`trading_day`、`held_days`）与五秒缓存新鲜度由宿主统一承担，不由本插件提供。
+- `eltdx` 第三方许可证保留在本仓库 `third_party/eltdx-3.3.5-LICENSE.txt`，仅限非商业学习与研究用途。
+
+## 开发检查
+
+先完成宿主开发环境初始化并安装插件依赖。在插件目录使用宿主虚拟环境运行：
+
+```powershell
+..\..\.venv\Scripts\python.exe -m pytest -q
+..\..\.venv\Scripts\ruff.exe check .
+..\..\.venv\Scripts\ruff.exe format --check .
+..\..\.venv\Scripts\ty.exe check --python ..\..\.venv\Scripts\python.exe
+..\..\.venv\Scripts\python.exe -m app.plugin_api check .
+```

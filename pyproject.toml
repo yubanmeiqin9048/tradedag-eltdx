@@ -1,0 +1,30 @@
+[project]
+name = "eltdx-market"
+version = "1.0.0"
+description = "Eltdx 源码行情插件"
+readme = "README.md"
+requires-python = ">=3.12"
+license-files = ["third_party/*.txt"]
+dependencies = [
+  "eltdx>=3.3.5,<4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3", "ruff>=0.11", "ty>=0.0.1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["../..", "tests"]
+addopts = ["--import-mode=append"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+extend-select = ["B", "W", "PERF", "UP", "I", "SIM"]
+
+[tool.ty.environment]
+python = "../../.venv"
+root = ["."]
+extra-paths = ["../..", "tests"]

@@ -1,0 +1,460 @@
+"""
+验证 Eltdx 协议细节：单位换算、涨跌停推算、目录分页与缓存、盘口/停牌/财务读取、单槽串行与连接复用。
+"""
+
+from datetime import timedelta
+from decimal import Decimal
+from threading import Event, Thread, get_ident
+from types import SimpleNamespace as Row
+from unittest.mock import DEFAULT, Mock
+
+import pytest
+from app.plugin_api import Problem, Quote, Rejected, Security
+from helpers import END, START, STOCK, Clock, bar, load_transport_module, open_capability, record, sdk
+
+
+def test_formula_quote_fields_keep_shares_and_yuan_units() -> None:
+    client = sdk()
+    client.quotes.get_snapshots.return_value = [
+        record(
+            last_price=12,
+            pre_close_price=10,
+            open_price=10,
+            high_price=15,
+            low_price=9,
+            total_hand=2000,
+            amount=2400000,
+        )
+    ]
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        quote = cap.quote(STOCK, END)
+        assert (quote.high, quote.low, quote.volume_shares, quote.amount) == (15, 9, 200000, 2400000)
+        assert quote.stamp.source == "eltdx"
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize("financial", [False, True])
+def test_empty_single_security_response_is_scoped_missing_data(financial: bool) -> None:
+    client = sdk()
+    client.quotes.get_snapshots.return_value = []
+    client.quotes.legacy.return_value = [record(trading_status_raw=0)]
+    client.corporate.finance_batch.return_value = Row(records=[])
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        with pytest.raises(Rejected) as caught:
+            if financial:
+                cap.facts(STOCK, END, financial=True)
+            else:
+                cap.quote(STOCK, END)
+        assert (caught.value.problem.code, caught.value.problem.subject) == ("missing_input", STOCK)
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize("value", [None, 0])
+def test_missing_or_zero_low_price_is_missing(value: float | None) -> None:
+    client = sdk()
+    client.quotes.get_snapshots.return_value = [
+        record(last_price=12, pre_close_price=10, open_price=10, low_price=value)
+    ]
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        assert cap.quote(STOCK, END).low is None
+    finally:
+        plugin.close()
+
+
+def test_financial_facts_are_opt_in_and_not_zero_filled() -> None:
+    client = sdk()
+    client.quotes.legacy.return_value = [record(trading_status_raw=0)]
+    client.corporate.finance_batch.return_value = Row(records=[record(circulating_shares=120000, total_shares=200000)])
+    clock = Clock()
+    plugin, cap = open_capability(clock, client)
+    try:
+        assert cap.facts(STOCK, END).circulating_shares is None
+        client.corporate.finance_batch.assert_not_called()
+        first = cap.facts(STOCK, END, financial=True)
+        assert (first.circulating_shares, first.total_shares) == (120000, 200000)
+        assert first.finance_stamp is not None and first.finance_stamp != first.stamp
+        client.corporate.finance_batch.assert_called_once_with(["sz000001"])
+        client.corporate.finance_batch.return_value = Row(records=[record(circulating_shares=0, total_shares=0)])
+        missing = cap.facts(STOCK, END, financial=True)
+        assert missing.circulating_shares is missing.total_shares is None
+    finally:
+        plugin.close()
+
+
+def test_financial_response_identity_and_failures_are_checked() -> None:
+    client = sdk()
+    client.quotes.legacy.return_value = [record(trading_status_raw=0)]
+    client.corporate.finance_batch.side_effect = OSError("credential-private")
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        with pytest.raises(Rejected) as caught:
+            cap.facts(STOCK, END, financial=True)
+        assert caught.value.problem.code == "read_failed"
+        assert "credential-private" not in caught.value.problem.message
+
+        client.corporate.finance_batch.side_effect = None
+        client.corporate.finance_batch.return_value = Row(records=[Row(code="600000", exchange="sh", market_id=1)])
+        with pytest.raises(Rejected) as mismatched:
+            cap.facts(STOCK, END, financial=True)
+        assert mismatched.value.problem.code == "read_failed"
+    finally:
+        plugin.close()
+
+
+def test_quote_native_responses_units_separate_stamps_and_single_retry() -> None:
+    client = sdk()
+    clock = Clock()
+    plugin, cap = open_capability(clock, client)
+    try:
+        first = cap.quote(STOCK, END)
+        assert (first.last, first.open, first.previous_close, first.change_pct) == (
+            Decimal("8.4"),
+            Decimal("8.08"),
+            8,
+            5,
+        )
+        assert (first.upper_limit, first.lower_limit) == (Decimal("8.80"), Decimal("7.20"))
+        assert [(b.rank, b.shares) for b in first.bids] == [(1, Decimal("112.5")), (3, 100)]
+        assert first.asks == () and first.book_stamp and first.stamp != first.book_stamp
+        assert first.stamp.source_time is None and first.stamp.trading_date == START.date()
+
+        client.quotes.get_snapshots.side_effect = OSError("private")
+        with pytest.raises(Rejected) as exc:
+            cap.quote(STOCK, END)
+        assert exc.value.problem.code == "read_failed" and "private" not in str(exc.value)
+        assert client.quotes.get_snapshots.call_count == 3
+    finally:
+        plugin.close()
+
+
+def test_auxiliary_facts_st_flag_and_legacy_suspension_bit() -> None:
+    client = sdk()
+    clock = Clock()
+    client.codes.list.return_value = [record(name=" *ST样本", category="a_share")]
+    client.quotes.legacy.return_value = [record(trading_status_raw=0x20)]
+    plugin, cap = open_capability(clock, client)
+    try:
+        result = cap.facts(STOCK, END)
+        assert (result.name, result.ordinary_a_share, result.st, result.suspended) == ("*ST样本", True, True, True)
+
+        client.quotes.legacy.return_value = []
+        assert cap.facts(STOCK, END).suspended is None
+        assert client.codes.list.call_count == 2 and client.quotes.legacy.call_count == 2
+
+        clock.at += timedelta(days=3)
+        client.codes.list.return_value = []
+        client.quotes.legacy.return_value = [record(trading_status_raw=0)]
+        unknown = cap.facts(STOCK, clock.at + timedelta(minutes=1))
+        assert (unknown.name, unknown.ordinary_a_share, unknown.st, unknown.suspended) == (None, None, None, False)
+    finally:
+        plugin.close()
+
+
+def test_depth_and_limit_outages_do_not_invent_levels_or_block_last_price() -> None:
+    client = sdk()
+    client.quotes.get_depth.side_effect = OSError("private")
+    client.codes.list.side_effect = ConnectionError("private")
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        value = cap.quote(STOCK, END)
+        assert value.last == Decimal("8.4") and value.upper_limit is value.lower_limit is None
+        assert value.book_stamp is None and value.bids == value.asks == ()
+        assert {p.field for p in value.problems} == {"upper_limit", "lower_limit", "bids", "asks"}
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_cold_directory_read_does_not_expire_first_quote(fails: bool) -> None:
+    client = sdk()
+    clock = Clock()
+
+    def directory(market: str, start: int = 0, limit: int = 1600) -> list[Row]:
+        clock.at += timedelta(seconds=3)
+        if fails:
+            raise OSError("private")
+        return [] if start else [record(name="普通股", category="a_share")]
+
+    client.codes.list.side_effect = directory
+    plugin, cap = open_capability(clock, client)
+    try:
+        quote = cap.quote(STOCK, END)
+        assert quote.last == Decimal("8.4") and quote.bids
+        assert quote.stamp.received_at == clock.now() == START + timedelta(seconds=6)
+        assert quote.upper_limit == (None if fails else Decimal("8.80"))
+        assert {p.field for p in quote.problems} == ({"upper_limit", "lower_limit"} if fails else set())
+        assert client.codes.list.call_count == 2
+        client.quotes.get_snapshots.assert_called_once()
+    finally:
+        plugin.close()
+
+
+def test_directory_read_consumes_original_quote_deadline() -> None:
+    client = sdk()
+    clock = Clock()
+
+    def directory(market: str, start: int = 0, limit: int = 1600) -> list[Row]:
+        clock.at += timedelta(seconds=3)
+        return [] if start else [record(name="普通股", category="a_share")]
+
+    client.codes.list.side_effect = directory
+    plugin, cap = open_capability(clock, client)
+    try:
+        with pytest.raises(Rejected) as exc:
+            cap.quote(STOCK, START + timedelta(seconds=5))
+        assert exc.value.problem.code == "timeout"
+        client.quotes.get_snapshots.assert_not_called()
+        client.quotes.get_depth.assert_not_called()
+    finally:
+        plugin.close()
+
+
+def test_security_directory_is_read_once_per_market_and_day_and_partial_reads_are_not_kept() -> None:
+    client = sdk()
+    clock = Clock()
+    other = Security("SZ", "000002")
+    client.codes.list.return_value = [
+        record(name="普通股", category="a_share"),
+        Row(exchange="sz", code="000002", market_id=0, name="另一股", category="a_share"),
+    ]
+    plugin, cap = open_capability(clock, client)
+    try:
+        client.codes.list.side_effect = [DEFAULT, OSError("private"), OSError("private")]
+        assert cap.quote(STOCK, END).upper_limit is None
+
+        client.codes.list.side_effect = lambda market, start=0, limit=1600: [] if start else DEFAULT
+        assert cap.quote(STOCK, END).upper_limit == Decimal("8.80")
+        calls = client.codes.list.call_count
+
+        client.quotes.get_snapshots.return_value = [
+            Row(exchange="sz", code="000002", market_id=0, last_price=8.4, pre_close_price=8, open_price=8.08)
+        ]
+        client.quotes.get_depth.return_value = Row(
+            records=[Row(exchange="sz", code="000002", market_id=0, buy_levels=[], sell_levels=[])]
+        )
+        assert cap.quote(other, END).upper_limit == Decimal("8.80")
+        assert client.codes.list.call_count == calls
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize(
+    ("name", "code", "expected"),
+    [
+        ("普通股", "300001", (Decimal("9.60"), Decimal("6.40"))),
+        ("普通股", "688001", (Decimal("9.60"), Decimal("6.40"))),
+        ("*ST样本", "000001", (Decimal("8.80"), Decimal("7.20"))),
+        ("N新股", "000001", (None, None)),
+        ("C新股", "300001", (None, None)),
+        ("S佳通", "000001", (None, None)),
+        ("", "000001", (None, None)),
+        ("国华退", "000001", (None, None)),
+        ("退市熊猫", "000001", (None, None)),
+        ("天龙退", "000001", (None, None)),
+    ],
+)
+def test_board_ratio_and_special_or_delisting_names_are_not_inferred(
+    name: str, code: str, expected: tuple[Decimal | None, Decimal | None]
+) -> None:
+    client = sdk()
+    security = Security("SH" if code.startswith("6") else "SZ", code)
+    identity = {"exchange": security.market.lower(), "code": code, "market_id": int(security.market == "SH")}
+    client.codes.list.return_value = [Row(**identity, name=name, category="a_share")]
+    client.quotes.get_snapshots.return_value = [Row(**identity, last_price=8.4, pre_close_price=8, open_price=8.08)]
+    client.quotes.get_depth.return_value = Row(records=[Row(**identity, buy_levels=[], sell_levels=[])])
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        q = cap.quote(security, END)
+        assert (q.upper_limit, q.lower_limit) == expected
+    finally:
+        plugin.close()
+
+
+def test_pending_native_call_keeps_slot_across_endpoint_types_and_reuses_worker() -> None:
+    client = sdk()
+    clock = Clock()
+    plugin, cap = open_capability(clock, client)
+    release = Event()
+    entered = Event()
+    seen_threads: list[int] = []
+
+    def delayed(_codes: list[str], **_kwargs: object) -> list[Row]:
+        seen_threads.append(get_ident())
+        entered.set()
+        release.wait(2)
+        clock.at += timedelta(seconds=1)
+        return [record(last_price=88, pre_close_price=8, open_price=8)]
+
+    client.quotes.get_snapshots.side_effect = delayed
+    cutoff = START + timedelta(milliseconds=120)
+    try:
+        for call in (cap.quote, cap.facts):
+            with pytest.raises(Rejected) as exc:
+                call(STOCK, cutoff)
+            assert exc.value.problem.code == "timeout"
+        assert entered.is_set() and client.codes.list.call_count == 2
+        assert not client.quotes.legacy.called and not client.quotes.get_depth.called
+    finally:
+        release.set()
+
+    def quick(_codes: list[str], **_kwargs: object) -> list[Row]:
+        seen_threads.append(get_ident())
+        return [record(last_price=8.4, pre_close_price=8, open_price=8.08)]
+
+    client.quotes.get_snapshots.side_effect = quick
+    try:
+        assert cap.quote(STOCK, END).last == Decimal("8.4")
+        assert len(seen_threads) == 2 and seen_threads[0] == seen_threads[1]
+    finally:
+        plugin.close()
+
+
+def test_stop_signal_batch_vs_common_failure_and_no_calendar_methods() -> None:
+    clock = Clock()
+    client = sdk()
+    client.quotes.legacy.return_value = [record(trading_status_raw=0)]
+    client.corporate.finance_batch.return_value = Row(records=[record(circulating_shares=0, total_shares=200000)])
+    plugin, cap = open_capability(clock, client)
+    try:
+        assert not hasattr(cap, "trading_day") and not hasattr(cap, "held_days")
+        other = Security("SZ", "000002")
+        batch = cap.quote_many((STOCK, other), END, fields=("last",))
+        assert isinstance(batch[STOCK], Quote)
+        missing = batch[other]
+        assert isinstance(missing, Problem) and (missing.code, missing.subject) == ("missing_input", other)
+
+        client.quotes.get_snapshots.side_effect = OSError("private")
+        with pytest.raises(Rejected) as failed:
+            cap.quote_many((STOCK, other), END, fields=("last",))
+        assert failed.value.problem.code == "read_failed"
+
+        client.quotes.get_snapshots.side_effect = None
+        stop = Event()
+        stop.set()
+        with pytest.raises(Rejected) as stopped:
+            cap.quote(STOCK, END, stop=stop)
+        assert stopped.value.problem.code == "timeout"
+    finally:
+        plugin.close()
+
+
+def test_budget_socket_reuses_connection_and_reconnects_only_on_transport_error() -> None:
+    transport = load_transport_module()
+    resolved: list[tuple[str, ...]] = []
+    created: list[Mock] = []
+
+    def fake_resolve(hosts: tuple[str, ...]) -> list[Row]:
+        resolved.append(tuple(hosts))
+        return [Row(address="127.0.0.1", port=7709)]
+
+    def fake_transport(*, hosts: list[str], timeout: float, heartbeat_interval: object) -> Mock:
+        assert hosts == ["127.0.0.1:7709"] and timeout == 4.0 and heartbeat_interval is None
+        sock = Mock()
+        sock.execute.return_value = "ok"
+        created.append(sock)
+        return sock
+
+    socket = transport.BudgetSocket(
+        "127.0.0.1:7709",
+        resolve_hosts=fake_resolve,
+        socket_factory=fake_transport,
+        transport_errors=(OSError,),
+    )
+    assert socket.execute(1) == "ok"
+    assert socket.execute(2) == "ok"
+    assert len(resolved) == 1 and len(created) == 1
+    created[0].close.assert_not_called()
+
+    created[0].execute.side_effect = OSError("broken pipe")
+    with pytest.raises(OSError):
+        socket.execute(3)
+    created[0].close.assert_called_once()
+    assert socket.execute(4) == "ok"
+    assert len(resolved) == 2 and len(created) == 2
+
+
+def test_budget_socket_aborts_before_transport_when_dns_exhausts_budget() -> None:
+    transport = load_transport_module()
+    clock = Clock()
+    created: list[Mock] = []
+
+    def slow_resolve(hosts: tuple[str, ...]) -> list[Row]:
+        clock.at += timedelta(seconds=2)
+        return [Row(address="127.0.0.1", port=7709)]
+
+    def fake_transport(*, hosts: list[str], timeout: float, heartbeat_interval: object) -> Mock:
+        sock = Mock()
+        created.append(sock)
+        return sock
+
+    slot = transport.RequestSlot(clock)
+    socket = transport.BudgetSocket(
+        "127.0.0.1:7709",
+        resolve_hosts=slow_resolve,
+        socket_factory=fake_transport,
+        transport_errors=(OSError,),
+    )
+    try:
+        with pytest.raises(Rejected) as caught:
+            slot.run(START + timedelta(seconds=1), lambda budget: budget.read(lambda: socket.execute(1)))
+        assert caught.value.problem.code == "timeout"
+        assert created == []
+    finally:
+        slot.drain()
+
+
+def test_worker_thread_shuts_down_on_plugin_close() -> None:
+    client = sdk()
+    client.bars.get.return_value = Row(exchange="sz", code="000001", bars=[bar(START - timedelta(days=1))])
+    plugin, cap = open_capability(Clock(), client)
+    entered, release = Event(), Event()
+    other = Security("SZ", "000002")
+
+    def slow_snapshots(codes: list[str], **_kwargs: object) -> list[Row]:
+        entered.set()
+        assert release.wait(2)
+        return [Row(exchange="sz", code=codes[0][2:], market_id=0, last_price=9, pre_close_price=8, open_price=8)]
+
+    client.quotes.get_snapshots.side_effect = slow_snapshots
+    holder = Thread(target=lambda: cap.quote_many((other,), END, fields=("last",)))
+    holder.start()
+    try:
+        assert entered.wait(2)
+    finally:
+        release.set()
+        holder.join(timeout=2)
+    plugin.close()
+    client.close.assert_called_once_with()
+
+
+def test_eltdx_sdk_exceptions_map_to_timeout_read_failed_and_field_problems() -> None:
+    from eltdx.exceptions import EltdxError, ResponseTimeoutError, TransportError
+
+    client = sdk()
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        client.quotes.get_snapshots.side_effect = ResponseTimeoutError("timed out")
+        with pytest.raises(Rejected) as timed_out:
+            cap.quote(STOCK, END)
+        assert timed_out.value.problem.code == "timeout"
+        assert client.quotes.get_snapshots.call_count == 2
+
+        client.quotes.get_snapshots.reset_mock()
+        client.quotes.get_snapshots.side_effect = TransportError("socket closed")
+        with pytest.raises(Rejected) as failed:
+            cap.quote(STOCK, END)
+        assert failed.value.problem.code == "read_failed"
+        assert client.quotes.get_snapshots.call_count == 2
+
+        client.quotes.get_snapshots.side_effect = None
+        client.quotes.get_depth.side_effect = EltdxError("depth failed")
+        quote = cap.quote(STOCK, END)
+        assert quote.last == Decimal("8.4")
+        assert {p.field for p in quote.problems} == {"bids", "asks"}
+    finally:
+        plugin.close()

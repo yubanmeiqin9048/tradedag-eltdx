@@ -1,0 +1,151 @@
+"""
+验证 Eltdx K 线分页协议：单页上限 800 根、`bar_time='start'`、复权映射、交易时段校验及缺根与失败区分。
+"""
+
+from datetime import timedelta
+from decimal import Decimal
+from typing import Any, Literal
+from unittest.mock import Mock
+
+import pytest
+from app.plugin_api import InputSpec, Rejected
+from helpers import START, STOCK, Clock, bar, open_capability, record
+
+
+def _setup(
+    period: Literal["day", "1m", "5m", "15m", "30m", "60m"],
+    adjustment: Literal["none", "forward", "backward"] = "none",
+    in_progress: bool = False,
+    count: int = 2,
+) -> tuple[Clock, Mock, list[Any], list[tuple[int, int, str]], Any, Any]:
+    clock = Clock(START.replace(hour=10, minute=0))
+    client = Mock()
+    bars: list[Any] = []
+    calls: list[tuple[int, int, str]] = []
+
+    def page(
+        code: str,
+        *,
+        period: str,
+        adjust: str,
+        start: int,
+        count: int,
+        all_pages: bool,
+        bar_time: str,
+    ) -> Any:
+        assert (code, all_pages, bar_time) == ("sz000001", False, "start")
+        calls.append((start, count, adjust))
+        selected = list(reversed(bars))[start : start + count][::-1]
+        return record(bars=selected)
+
+    client.bars.get.side_effect = page
+    plugin, cap = open_capability(clock, client)
+    spec = InputSpec(period, adjustment, in_progress, count)
+
+    def read() -> Any:
+        return cap.history(STOCK, spec, clock.at, clock.at + timedelta(minutes=1))
+
+    return clock, client, bars, calls, read, plugin
+
+
+def test_daily_history_uses_actual_rows_only_and_converts_volume_lots_to_shares() -> None:
+    clock, client, bars, calls, read, plugin = _setup("day")
+    try:
+        bars.extend(bar(clock.at - timedelta(days=n)) for n in [9, 2, 0])
+        history = read()
+        assert not client.trades.history.called and not client.quotes.get_snapshots.called
+        assert [b.start.day for b in history.bars] == [11, 18]
+        assert all(b.complete and b.end.hour == 15 for b in history.bars)
+        assert history.bars[0].volume_shares == Decimal("12.34") and history.bars[0].amount == Decimal("520.01")
+        assert calls == [(0, 2, "none"), (2, 1, "none")]
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize(("adjust", "wire"), [("none", "none"), ("forward", "qfq"), ("backward", "hfq")])
+def test_adjustment_wire_mapping(adjust: Literal["none", "forward", "backward"], wire: str) -> None:
+    clock, _, bars, calls, read, plugin = _setup("5m", adjust, count=3)
+    try:
+        bars.extend(bar(clock.at - timedelta(minutes=n)) for n in [15, 10, 5])
+        history = read()
+        assert len(history.bars) == 3
+        assert calls == [(0, 3, wire)]
+    finally:
+        plugin.close()
+
+
+def test_paging_chunks_at_800_bars() -> None:
+    clock, _, bars, calls, read, plugin = _setup("day", "none", count=850)
+    try:
+        bars.extend(bar(clock.at - timedelta(days=n)) for n in range(900, 0, -1))
+        history = read()
+        assert len(history.bars) == 850
+        assert calls == [(0, 800, "none"), (800, 50, "none")]
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize(("period", "minutes"), [("1m", 1), ("5m", 5), ("15m", 15), ("30m", 30), ("60m", 60)])
+def test_session_end_is_inclusive_and_rejects_out_of_session_minute_bars(
+    period: Literal["1m", "5m", "15m", "30m", "60m"], minutes: int
+) -> None:
+    clock, _, bars, _, read, plugin = _setup(period, "backward", count=1)
+    try:
+        clock.at = clock.at.replace(year=2027, hour=11, minute=30)
+        bars.append(bar(clock.at - timedelta(minutes=minutes)))
+        item = read().bars[-1]
+        assert item.complete and item.end == clock.at
+
+        bars.clear()
+        bars.append(bar(clock.at.replace(hour=12, minute=0)))
+        with pytest.raises(Rejected) as invalid:
+            read()
+        assert invalid.value.problem.code == "read_failed"
+    finally:
+        plugin.close()
+
+
+def test_history_short_differs_from_incomplete_page_transport_failure() -> None:
+    clock, client, bars, _, read, plugin = _setup("day", "forward")
+    try:
+        bars.append(bar(clock.at - timedelta(days=1)))
+        with pytest.raises(Rejected) as short:
+            read()
+        assert short.value.problem.code == "history_short"
+
+        original = client.bars.get.side_effect
+
+        def broken(*args: Any, **kwargs: Any) -> Any:
+            if kwargs["start"]:
+                raise ConnectionError("private")
+            return original(*args, **kwargs)
+
+        client.bars.get.side_effect = broken
+        with pytest.raises(Rejected) as incomplete:
+            read()
+        assert incomplete.value.problem.code == "read_failed"
+    finally:
+        plugin.close()
+
+
+def test_slow_second_page_preserves_first_page_live_bar_receipt_stamp() -> None:
+    clock, client, bars, _, read, plugin = _setup("1m", "none", True, count=2)
+    try:
+        bars.extend([bar(clock.at - timedelta(minutes=1)), bar(clock.at)])
+        first_page_at = clock.at
+        original = client.bars.get.side_effect
+
+        def short_pages(*args: Any, **kwargs: Any) -> Any:
+            page = original(*args, **kwargs)
+            if not kwargs["start"]:
+                page.bars = page.bars[-1:]
+            else:
+                clock.at += timedelta(seconds=6)
+            return page
+
+        client.bars.get.side_effect = short_pages
+        history = read()
+        assert history.bars[-1].complete is False
+        assert history.stamp.received_at == first_page_at
+    finally:
+        plugin.close()
