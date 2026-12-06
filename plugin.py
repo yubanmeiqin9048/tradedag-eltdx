@@ -6,13 +6,11 @@ import re
 from typing import Any, ClassVar
 
 from app.plugin_api import (
-    FRAMEWORK_VERSION,
     ConfigField,
     ConfigValue,
     Plugin,
     PluginContext,
 )
-from app.plugin_api.market import MARKET_API_VERSION, MARKET_CAPABILITY_ID
 
 from .reader import EltdxMarketCapability
 from .transport import load_eltdx_errors, native_client
@@ -39,8 +37,8 @@ class EltdxPlugin(Plugin):
     plugin_id: ClassVar[str] = "eltdx"
     name: ClassVar[str] = "Eltdx 行情"
     version: ClassVar[str] = "1.0.0"
-    framework_version: ClassVar[int] = FRAMEWORK_VERSION
-    capabilities: ClassVar[dict[str, int]] = {MARKET_CAPABILITY_ID: MARKET_API_VERSION}
+    framework_version: ClassVar[int] = 1
+    capabilities: ClassVar[dict[str, int]] = {"market": 1}
     dependencies: ClassVar[tuple[str, ...]] = ("eltdx>=3.3.5,<4",)
 
     def __init__(
@@ -117,7 +115,7 @@ class EltdxPlugin(Plugin):
         :param capability_id: 宿主请求的能力标识。
         :return: `EltdxMarketCapability` 实例或 None。
         """
-        if capability_id == MARKET_CAPABILITY_ID:
+        if capability_id == "market":
             return self._market
         return None
 
