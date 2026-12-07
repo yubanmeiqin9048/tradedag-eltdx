@@ -1,10 +1,10 @@
 # Eltdx 1.0.0 行情插件
 
-用于在交易工作台中通过 `eltdx` 读取沪深普通 A 股实时报价、五档盘口、辅助事实（名称、分类、停牌状态、股本）及历史 K 线。需要 Python 3.12+ 和支持通用插件框架 v1 及 `app.plugin_api.market` v1 的工作台。
+本仓库为独立维护的 [trading](https://github.com/yubanmeiqin9048/trading) 行情来源插件，用于在工作台中通过 `eltdx` 读取沪深普通 A 股实时报价、五档盘口、辅助事实（名称、分类、停牌状态、股本）及历史 K 线。需要 Python 3.12+ 以及支持通用插件框架 v1 和 `app.plugin_api.market` v1 的 `trading` 工作台。
 
 ## 安装与更新
 
-1. 停止工作台，将完整的 `eltdx` 目录放入 `<工作台>/plugins/`。主仓库不附带行情插件与 `eltdx` 依赖，需单独取得并安装。
+1. 停止工作台，将本仓库完整目录放入 `<工作台>/plugins/eltdx/`。
 2. 更新时先把旧目录移出 `plugins/` 留作备份，再放入新目录。
 3. 在工作台根目录运行：
 
@@ -32,12 +32,17 @@
 
 ## 开发检查
 
-先完成宿主开发环境初始化并安装插件依赖。在插件目录使用宿主虚拟环境运行：
+先在目标工作台完成开发环境初始化并安装本插件依赖。当本仓库位于 `<工作台>/plugins/eltdx/` 时，在插件目录使用工作台虚拟环境运行：
 
 ```powershell
 ..\..\.venv\Scripts\python.exe -m pytest -q
 ..\..\.venv\Scripts\ruff.exe check .
 ..\..\.venv\Scripts\ruff.exe format --check .
 ..\..\.venv\Scripts\ty.exe check --python ..\..\.venv\Scripts\python.exe
-..\..\.venv\Scripts\python.exe -m app.plugin_api check .
+```
+
+在工作台根目录运行离线契约检查：
+
+```powershell
+.\.venv\Scripts\python.exe -m app.plugin_api check plugins\eltdx
 ```
