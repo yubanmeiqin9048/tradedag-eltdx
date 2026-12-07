@@ -1,5 +1,5 @@
 """
-Eltdx 行情插件容器（行情能力 v1）：构造阶段零副作用，在 `start()` 惰性导入 `eltdx` 并准备能力对象。
+Eltdx 插件容器，在 `start()` 惰性导入 SDK 并为行情和选股来源准备能力对象。
 """
 
 import re
@@ -13,9 +13,11 @@ from app.plugin_api import (
 )
 
 from .reader import EltdxMarketCapability
-from .transport import load_eltdx_errors, native_client
+from .sources import EltdxSourcesCapability, native_board_reader
+from .transport import RequestSlot, load_eltdx_errors, native_client
 
 _ENDPOINT_PATTERN = re.compile(r"[a-zA-Z0-9.-]+:([0-9]{1,5})")
+_BOARD_CODE_PATTERN = re.compile(r"[0-9]{6}")
 
 
 def _valid_endpoint(value: str) -> bool:
@@ -31,14 +33,14 @@ def _valid_endpoint(value: str) -> bool:
 
 class EltdxPlugin(Plugin):
     """
-    Eltdx 源码目录插件容器；分离插件生命周期与 `EltdxMarketCapability` 能力对象。
+    Eltdx 源码目录插件容器，统一管理行情和选股来源的请求槽与客户端。
     """
 
     plugin_id: ClassVar[str] = "eltdx"
-    name: ClassVar[str] = "Eltdx 行情"
-    version: ClassVar[str] = "1.0.0"
+    name: ClassVar[str] = "Eltdx 行情与选股"
+    version: ClassVar[str] = "1.1.0"
     framework_version: ClassVar[int] = 1
-    capabilities: ClassVar[dict[str, int]] = {"market": 1}
+    capabilities: ClassVar[dict[str, int]] = {"market": 1, "sources": 1}
     dependencies: ClassVar[tuple[str, ...]] = ("eltdx>=3.3.5,<4",)
 
     def __init__(
@@ -51,12 +53,14 @@ class EltdxPlugin(Plugin):
         super().__init__(config, context)
         self._injected_client = client
         self._client: Any = None
+        self._slot: RequestSlot | None = None
         self._market: EltdxMarketCapability | None = None
+        self._sources: EltdxSourcesCapability | None = None
 
     @classmethod
     def config_fields(cls) -> tuple[ConfigField, ...]:
         """
-        声明可选行情服务器地址字段；留空时使用 `eltdx` SDK 默认主机列表。
+        声明可选行情服务器地址和选股来源板块代码。
 
         :return: 有序配置字段元组。
         """
@@ -69,67 +73,89 @@ class EltdxPlugin(Plugin):
                 required=False,
                 default="",
             ),
+            ConfigField(
+                key="board_codes",
+                label="选股板块代码",
+                kind="text",
+                description="可选，填写通达信六位板块代码，多个代码用逗号分隔",
+                required=False,
+                default="",
+            ),
         )
 
     @classmethod
     def validate_config(cls, config: dict[str, ConfigValue]) -> dict[str, ConfigValue]:
         """
-        校验可选行情服务器地址格式，不建立网络连接，也不在异常中回显配置值。
+        校验行情地址和板块代码格式，归一化分隔符并去除重复代码。
 
         :param config: 已通过宿主基础类型校验的配置字典。
         :return: 归一化后的配置字典。
-        :raises ValueError: 包含未声明字段或地址格式不合法时抛出。
+        :raises ValueError: 包含未声明字段或配置格式不合法时抛出。
         """
-        if set(config.keys()) - {"endpoint"}:
+        if config.keys() - {"endpoint", "board_codes"}:
             raise ValueError("存在未声明的配置字段")
         endpoint = config.get("endpoint", "")
         if not isinstance(endpoint, str) or not _valid_endpoint(endpoint):
             raise ValueError("行情地址格式无效，须留空或填写 主机:端口")
-        return {"endpoint": endpoint}
+        boards = config.get("board_codes", "")
+        codes = (
+            [code.strip() for code in re.split("[,，]", boards)] if isinstance(boards, str) and boards.strip() else []
+        )
+        if not isinstance(boards, str) or any(not _BOARD_CODE_PATTERN.fullmatch(code) for code in codes):
+            raise ValueError("选股板块代码须为逗号分隔的六位数字代码")
+        return {"endpoint": endpoint, "board_codes": ",".join(dict.fromkeys(codes))}
 
     def start(self) -> None:
         """
-        惰性导入 `eltdx` 并构造同步行情客户端与 `EltdxMarketCapability`；重复调用幂等。
+        惰性导入 SDK，构造客户端、共享请求槽和能力对象。重复调用幂等。
         """
-        if self._market is not None:
+        if self._sources is not None:
             return
         endpoint = str(self.config.get("endpoint", ""))
-        if self._injected_client is not None:
-            client = self._injected_client
-            errors = load_eltdx_errors(required=False)
-        else:
-            client = native_client(endpoint)
-            errors = load_eltdx_errors(required=True)
+        client = native_client(endpoint) if self._injected_client is None else self._injected_client
         self._client = client
+        errors = load_eltdx_errors(required=self._injected_client is None)
+        clock = self.context.clock
+        self._slot = RequestSlot(clock, errors=errors)
         self._market = EltdxMarketCapability(
-            self.context.clock,
+            clock, client=client, source=self.plugin_id, errors=errors, slot=self._slot
+        )
+        board_codes = str(self.config.get("board_codes", ""))
+        boards = tuple(board_codes.split(",")) if board_codes else ()
+        self._sources = EltdxSourcesCapability(
+            clock,
             client=client,
-            source=self.plugin_id,
-            errors=errors,
+            slot=self._slot,
+            board_codes=boards,
+            board_reader=native_board_reader() if boards else None,
         )
 
     def capability(self, capability_id: str) -> object | None:
         """
-        按能力标识返回行情能力对象；未启动或非行情能力返回 None。
+        按能力标识返回已启动的行情或选股来源对象。
 
         :param capability_id: 宿主请求的能力标识。
-        :return: `EltdxMarketCapability` 实例或 None。
+        :return: 能力对象，未启动或标识未知时返回 None。
         """
         if capability_id == "market":
             return self._market
+        if capability_id == "sources":
+            return self._sources
         return None
 
     def close(self) -> None:
         """
         排空内部请求槽工作线程并关闭底层客户端；重复调用安全幂等。
         """
-        market = self._market
+        slot = self._slot
         client = self._client
         self._market = None
+        self._sources = None
+        self._slot = None
         self._client = None
         try:
-            if market is not None:
-                market.drain()
+            if slot is not None:
+                slot.drain()
         finally:
             if client is not None and hasattr(client, "close"):
                 client.close()

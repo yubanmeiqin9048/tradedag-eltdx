@@ -132,6 +132,7 @@ class EltdxMarketCapability(MarketCapability):
         clock: Clock,
         *,
         client: Any,
+        slot: RequestSlot,
         source: str = "eltdx",
         errors: EltdxErrorTypes | None = None,
     ) -> None:
@@ -147,7 +148,7 @@ class EltdxMarketCapability(MarketCapability):
             AttributeError,
             ArithmeticError,
         )
-        self._slot = RequestSlot(clock, errors=self._errors)
+        self._slot = slot
         self._directory = Cache[tuple[str, date], dict[str, list[Any]]](capacity=4)
 
     def _stamp(self, source_time: datetime | None = None) -> Stamp:
@@ -487,9 +488,3 @@ class EltdxMarketCapability(MarketCapability):
             return History(security, spec, evidence, tuple(rows))
 
         return self._slot.run(deadline, collect, stop=stop)
-
-    def drain(self) -> None:
-        """
-        等待请求槽内原生读取结束并回收工作线程；可重复调用。
-        """
-        self._slot.drain()

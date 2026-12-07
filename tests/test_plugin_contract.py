@@ -24,8 +24,10 @@ from app.plugin_api.market import (
     MARKET_CAPABILITY_ID,
     MarketCapability,
 )
+from app.plugin_api.sources import SOURCES_API_VERSION, SOURCES_CAPABILITY_ID, SourcesCapability
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
+CAPABILITY_VERSIONS = {MARKET_CAPABILITY_ID: MARKET_API_VERSION, SOURCES_CAPABILITY_ID: SOURCES_API_VERSION}
 HOST_ROOT = next(
     (candidate for candidate in (Path(p) for p in sys.path) if (candidate / "app" / "plugin_api").is_dir()),
     PLUGIN_DIR.parent.parent,
@@ -54,18 +56,18 @@ def test_import_has_no_side_effects_and_defers_eltdx_dependency() -> None:
 def test_check_plugin_passes_offline_without_calling_start(tmp_path: Path) -> None:
     ok_default, message_default = check_plugin(
         PLUGIN_DIR,
-        capability_versions={MARKET_CAPABILITY_ID: MARKET_API_VERSION},
+        capability_versions=CAPABILITY_VERSIONS,
     )
     assert ok_default, message_default
     assert "eltdx" in message_default
     assert "未调用 start()" in message_default
 
     config_file = tmp_path / "eltdx.json"
-    config_file.write_text(json.dumps({"endpoint": "127.0.0.1:7709"}), encoding="utf-8")
+    config_file.write_text(json.dumps({"endpoint": "127.0.0.1:7709", "board_codes": "880472"}), encoding="utf-8")
     ok_cfg, message_cfg = check_plugin(
         PLUGIN_DIR,
         config_path=config_file,
-        capability_versions={MARKET_CAPABILITY_ID: MARKET_API_VERSION},
+        capability_versions=CAPABILITY_VERSIONS,
     )
     assert ok_cfg, message_cfg
     assert "配置校验通过" in message_cfg
@@ -75,7 +77,7 @@ def test_check_plugin_passes_offline_without_calling_start(tmp_path: Path) -> No
     ok_bad, message_bad = check_plugin(
         PLUGIN_DIR,
         config_path=bad_config,
-        capability_versions={MARKET_CAPABILITY_ID: MARKET_API_VERSION},
+        capability_versions=CAPABILITY_VERSIONS,
     )
     assert not ok_bad
     assert "secret-user" not in message_bad
@@ -85,22 +87,27 @@ def test_plugin_metadata_and_config_validation() -> None:
     plugin_cls = load_plugin(PLUGIN_DIR)
 
     assert plugin_cls.plugin_id == "eltdx"
-    assert plugin_cls.name == "Eltdx 行情"
-    assert plugin_cls.version == "1.0.0"
+    assert plugin_cls.name == "Eltdx 行情与选股"
+    assert plugin_cls.version == "1.1.0"
     assert plugin_cls.framework_version == FRAMEWORK_VERSION
-    assert plugin_cls.capabilities == {MARKET_CAPABILITY_ID: MARKET_API_VERSION}
+    assert plugin_cls.capabilities == CAPABILITY_VERSIONS
     assert plugin_cls.dependencies == ("eltdx>=3.3.5,<4",)
 
     fields = {field.key: field for field in plugin_cls.config_fields()}
-    assert set(fields) == {"endpoint"}
+    assert set(fields) == {"endpoint", "board_codes"}
     assert fields["endpoint"].kind == "text"
     assert fields["endpoint"].required is False
     assert fields["endpoint"].default == ""
 
-    assert normalize_config(plugin_cls, {}) == {"endpoint": ""}
-    assert normalize_config(plugin_cls, {"endpoint": ""}) == {"endpoint": ""}
+    assert normalize_config(plugin_cls, {}) == {"endpoint": "", "board_codes": ""}
+    assert normalize_config(plugin_cls, {"endpoint": ""}) == {"endpoint": "", "board_codes": ""}
     assert normalize_config(plugin_cls, {"endpoint": "quotes.example.invalid:7709"}) == {
-        "endpoint": "quotes.example.invalid:7709"
+        "endpoint": "quotes.example.invalid:7709",
+        "board_codes": "",
+    }
+    assert normalize_config(plugin_cls, {"board_codes": " 880472，880515, 880472,000300 "}) == {
+        "endpoint": "",
+        "board_codes": "880472,880515,000300",
     }
 
     for bad in (
@@ -112,12 +119,15 @@ def test_plugin_metadata_and_config_validation() -> None:
         {"endpoint": "https://127.0.0.1:7709"},
         {"endpoint": "127.0.0.1:7709?token=1"},
         {"endpoint": "127.0.0.1:7709\n"},
+        {"board_codes": "880472,,880515"},
+        {"board_codes": "sh880472"},
+        {"board_codes": "８８０４７２"},
     ):
         with pytest.raises(ValueError):
             normalize_config(plugin_cls, bad)
 
 
-def test_two_step_lifecycle_separates_container_and_market_capability() -> None:
+def test_two_step_lifecycle_exposes_market_and_sources() -> None:
     plugin_cls: Any = load_plugin(PLUGIN_DIR)
     client = Mock()
     plugin = plugin_cls(
@@ -126,19 +136,26 @@ def test_two_step_lifecycle_separates_container_and_market_capability() -> None:
         client=client,
     )
     assert plugin.capability(MARKET_CAPABILITY_ID) is None
+    assert plugin.capability(SOURCES_CAPABILITY_ID) is None
     assert plugin.capability("unknown") is None
 
     plugin.start()
     cap = plugin.capability(MARKET_CAPABILITY_ID)
     assert isinstance(cap, MarketCapability)
+    sources = plugin.capability(SOURCES_CAPABILITY_ID)
+    assert isinstance(sources, SourcesCapability)
+    assert [strategy.strategy_id for strategy in sources.strategies()] == ["all_a_shares"]
+    assert client.mock_calls == []
     assert plugin.capability("unknown") is None
 
     plugin.start()
     assert plugin.capability(MARKET_CAPABILITY_ID) is cap
+    assert plugin.capability(SOURCES_CAPABILITY_ID) is sources
 
     plugin.close()
     client.close.assert_called_once_with()
     assert plugin.capability(MARKET_CAPABILITY_ID) is None
+    assert plugin.capability(SOURCES_CAPABILITY_ID) is None
     plugin.close()
     client.close.assert_called_once_with()
 

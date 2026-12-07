@@ -1,0 +1,170 @@
+"""
+从 Eltdx 读取完整的沪深普通 A 股目录及指定通达信板块的成分名单。
+"""
+
+from collections.abc import Callable
+from datetime import date, datetime
+from itertools import cycle
+from struct import unpack_from
+from typing import Any
+
+from app.plugin_api import Clock, Problem, Rejected, Security, market_for
+from app.plugin_api.sources import ObservedMember, SourceObservation, SourcesCapability, SourceStrategy, StopSignal
+
+from .transport import Budget, RequestSlot
+from .values import BEIJING
+
+_ALL_A_SHARES = SourceStrategy("all_a_shares", "全市场（沪深普通 A 股）")
+_BOARD_MARKETS = {0: "SZ", 1: "SH"}
+_BOARD_PAGE_SIZE = 80
+_CODE_PAGE_SIZE = 1600
+
+type BoardReader = Callable[[str, Budget], dict[Security, str]]
+
+
+def native_board_reader() -> BoardReader:
+    """
+    惰性加载 MAC 板块查询。读取稳定排序的证券身份和名称，核对分页报文中的总数。
+
+    :return: 按板块代码与读取预算查询候选名单的函数。
+    """
+    from eltdx.mac import MacConnection, SortOrder, SortType, convert_board_code
+    from eltdx.mac.bitmap import RESP_BITMAP_SIZE
+    from eltdx.mac.commands import BoardMembersQuotesCmd
+    from eltdx.mac.hosts import MAC_HOSTS, MAC_PORT
+    from eltdx.mac.models import MacQuoteField
+
+    class BoardPage(BoardMembersQuotesCmd):
+        total: int
+
+        def parse_response(self, body: bytes) -> list[MacQuoteField]:
+            self.total = unpack_from("<I", body, RESP_BITMAP_SIZE)[0]
+            return super().parse_response(body)
+
+    def read_board(board_code: str, budget: Budget) -> dict[Security, str]:
+        hosts = cycle(MAC_HOSTS)
+        protocol_code = convert_board_code(board_code)
+
+        def collect() -> dict[Security, str]:
+            names: dict[Security, str] = {}
+            seen: set[tuple[int, str]] = set()
+            total = None
+            with MacConnection(next(hosts), MAC_PORT, min(4.0, budget.remaining())) as connection:
+                while total is None or len(seen) < total:
+                    budget.remaining()
+                    command = BoardPage(protocol_code, SortType.CODE, len(seen), _BOARD_PAGE_SIZE, SortOrder.ASC)
+                    rows = connection.execute(command)
+                    if total is None:
+                        total = command.total
+                    if total != command.total or not rows or len(rows) > min(_BOARD_PAGE_SIZE, total - len(seen)):
+                        raise ValueError("板块不存在或成分股名单不完整。")
+                    for row in rows:
+                        key = (row.market, row.code)
+                        if key in seen or not row.code.isalnum():
+                            raise ValueError("板块成分股记录无效或重复。")
+                        seen.add(key)
+                        market = market_for(row.code)
+                        if market is not None and market == _BOARD_MARKETS.get(row.market):
+                            names[Security(market, row.code)] = row.name.strip()
+            return names
+
+        return budget.read(collect)
+
+    return read_board
+
+
+class EltdxSourcesCapability(SourcesCapability):
+    """
+    提供全市场和已配置板块的当日完整名单，使用与行情能力共用的请求槽。
+    """
+
+    def __init__(
+        self,
+        clock: Clock,
+        *,
+        client: Any,
+        slot: RequestSlot,
+        board_codes: tuple[str, ...],
+        board_reader: BoardReader | None,
+    ) -> None:
+        self._clock = clock
+        self._client = client
+        self._slot = slot
+        self._boards = {f"board:{code}": code for code in board_codes}
+        self._strategies = (
+            _ALL_A_SHARES,
+            *(SourceStrategy(strategy_id, f"通达信板块 {code}") for strategy_id, code in self._boards.items()),
+        )
+        self._board_reader = board_reader
+
+    def strategies(self) -> tuple[SourceStrategy, ...]:
+        """
+        返回启动时已确定的策略目录，供宿主的来源节点选择。
+        """
+        return self._strategies
+
+    def _market_names(self, budget: Budget) -> dict[Security, str]:
+        names: dict[Security, str] = {}
+        for exchange in ("sh", "sz"):
+            total = budget.read(lambda exchange=exchange: self._client.codes.count(exchange))
+            if type(total) is not int or total <= 0:
+                raise ValueError("证券代码表总数无效。")
+            seen: set[str] = set()
+            while len(seen) < total:
+                offset = len(seen)
+                rows = budget.read(
+                    lambda exchange=exchange, offset=offset: self._client.codes.list(
+                        exchange, start=offset, limit=_CODE_PAGE_SIZE
+                    )
+                )
+                if not isinstance(rows, (list, tuple)) or not rows or len(rows) > min(_CODE_PAGE_SIZE, total - offset):
+                    raise ValueError("证券代码表分页不完整。")
+                for row in rows:
+                    code = row.code
+                    if row.exchange != exchange or not isinstance(code, str) or not code or code in seen:
+                        raise ValueError("证券代码表包含无效或重复的证券。")
+                    seen.add(code)
+                    market = market_for(code)
+                    if row.category == "a_share" and market is not None and market.lower() == exchange:
+                        names[Security(market, code)] = (row.name or "").strip()
+        return names
+
+    def read(
+        self,
+        strategy_id: str,
+        trading_date: date,
+        deadline: datetime,
+        *,
+        observed: tuple[ObservedMember, ...] = (),
+        stop: StopSignal | None = None,
+    ) -> SourceObservation:
+        """
+        读取当天一次完整名单，失败时返回脱敏问题并使用宿主默认重试间隔。
+        """
+        if trading_date != self._clock.now().astimezone(BEIJING).date():
+            return SourceObservation("failed", problem=Problem("invalid", "仅支持读取当前北京时间交易日的名单。"))
+        board = self._boards.get(strategy_id)
+        board_reader = self._board_reader
+        if strategy_id == _ALL_A_SHARES.strategy_id:
+            collect = self._market_names
+        elif board is not None and board_reader is not None:
+
+            def collect(budget: Budget) -> dict[Security, str]:
+                return board_reader(board, budget)
+        else:
+            return SourceObservation("failed", problem=Problem("invalid", "未知的 Eltdx 选股来源策略。"))
+
+        try:
+            names = self._slot.run(deadline, collect, stop=stop)
+        except Rejected as exc:
+            return SourceObservation("failed", problem=exc.problem)
+        received_at = self._clock.now()
+        if received_at.astimezone(BEIJING).date() != trading_date:
+            return SourceObservation("failed", problem=Problem("timeout", "读取已超过请求的交易日。"))
+        return SourceObservation(
+            "complete",
+            members=tuple(names),
+            names={security: name for security, name in names.items() if name},
+            received_at=received_at,
+            replace=True,
+        )
