@@ -1,7 +1,7 @@
 [project]
-name = "eltdx-market"
+name = "tradedag-eltdx"
 version = "1.1.0"
-description = "Eltdx 行情与选股来源插件"
+description = "TradeDAG Eltdx 行情与选股来源插件"
 readme = "README.md"
 requires-python = ">=3.12"
 license-files = ["third_party/*.txt"]
