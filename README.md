@@ -1,4 +1,4 @@
-# Eltdx 1.1.0 行情与选股来源插件
+# tradedag-eltdx（1.1.0 行情与选股来源插件）
 
 本仓库为独立维护的 [TradeDAG](https://github.com/yubanmeiqin9048/TradeDAG) 插件，通过 `eltdx` 提供沪深普通 A 股实时报价、五档盘口、辅助事实（名称、分类、停牌状态、股本）、历史 K 线及候选股票名单。需要 Python 3.12+ 以及支持通用插件框架 v1、`app.plugin_api.market` v1 和 `app.plugin_api.sources` v1 的 TradeDAG 工作台。
 
