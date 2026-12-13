@@ -209,7 +209,7 @@ class BudgetSocket:
 
     def poll_push(self, timeout: float | None = 0.0, *, parse: bool = False) -> Any:
         """
-        透传底层推送轮询接口；未建连时返回 None。
+        调用底层接口轮询推送。未连接时返回 None。
         """
         return self._socket.poll_push(timeout, parse=parse) if self._socket is not None else None
 
@@ -257,7 +257,7 @@ class RequestSlot:
                 done.set_result(value)
             except Rejected as exc:
                 done.set_exception(exc)
-            except Exception:  # noqa: BLE001 — 线程边界必须唤醒等待方，并屏蔽 SDK、传输及响应中的敏感信息。
+            except Exception:  # noqa: BLE001  线程边界必须唤醒等待方，并屏蔽 SDK、传输及响应中的敏感信息。
                 done.set_exception(Rejected(Problem("read_failed", "上游响应无法读取。")))
             finally:
                 _active_budget.reset(token)
