@@ -13,6 +13,53 @@ from app.plugin_api import Problem, Quote, Rejected, Security
 from helpers import END, START, STOCK, Clock, bar, load_transport_module, open_capability, record, sdk
 
 
+def test_daily_events_exclude_unclosed_dates_and_do_not_certify_absence() -> None:
+    client = sdk()
+    day = START.date() - timedelta(days=1)
+    client.f10.limit_up_down_list.return_value = Row(
+        ok=True,
+        rows=[
+            Row(
+                trading_date="11月19日",
+                trading_date_value="20261119",
+                market="sz",
+                code="000001",
+                status="limit_up",
+                seal_amount=120000,
+                broken_count=2,
+            )
+        ],
+    )
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        window = cap.limit_events((day, START.date()), START, END)
+        client.f10.limit_up_down_list.assert_called_once_with("20261119", "20261119")
+        assert not window.complete_days
+        (event,) = window.events
+        assert (event.security, event.trading_date, event.seal_amount, event.broken_count) == (STOCK, day, 120000, 2)
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize("offset", [0, 1])
+def test_auction_and_flow_require_same_day_records(offset: int) -> None:
+    client = sdk()
+    day = START.date() - timedelta(days=offset)
+    client.quotes.get_snapshots.return_value = [record(open_price=10, open_amount_yuan=83000)]
+    client.auctions.series.return_value = record(trading_date=day, points=[Row(time_seconds=33900, price=10)])
+    client.money_flow.daily.return_value = Row(full_code="sz000001", records=[Row(date=day, main_net=-2400)])
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        quote = cap.quote_many((STOCK,), END, fields=("auction_amount", "main_net_inflow"))[STOCK]
+        assert isinstance(quote, Quote)
+        assert (quote.auction_price, quote.auction_amount, quote.main_net_inflow) == (
+            (None, None, None) if offset else (10, 83000, -2400)
+        )
+        assert (quote.flow_stamp is None) == bool(offset)
+    finally:
+        plugin.close()
+
+
 def test_formula_quote_fields_keep_shares_and_yuan_units() -> None:
     client = sdk()
     client.quotes.get_snapshots.return_value = [

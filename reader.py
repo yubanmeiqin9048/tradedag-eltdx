@@ -175,27 +175,32 @@ class EltdxMarketCapability(MarketCapability):
         """
         读取明确日期的涨停事件；当前上游不提供完整日期清单，因此不声明名单完整。
         """
-        selected = tuple(sorted(set(days)))
+        cutoff = min(as_of, self.clock.now()).astimezone(BEIJING)
+        selected = tuple(sorted(day for day in set(days) if datetime.combine(day, time(15), BEIJING) <= cutoff))
         if not selected:
             return LimitEvents(self._stamp(), frozenset(), ())
 
         def collect(budget: Budget) -> LimitEvents:
             response = budget.read(
-                lambda: self._client.f10.limit_up_down_list(selected[0], selected[-1])
+                lambda: self._client.f10.limit_up_down_list(
+                    selected[0].strftime("%Y%m%d"), selected[-1].strftime("%Y%m%d")
+                )
             )
             if not response.ok:
                 raise Rejected(Problem("read_failed", "逐日涨停事件读取失败。"))
             requested = set(selected)
             events = []
             for row in response.rows:
-                event_day = row.trade_date
-                if isinstance(event_day, str):
-                    event_day = date.fromisoformat(event_day[:10]) if "-" in event_day else date(
-                        int(event_day[:4]), int(event_day[4:6]), int(event_day[6:8])
-                    )
-                security = Security((row.market or "").upper(), row.code or "")
-                if event_day not in requested or security.market not in {"SH", "SZ"} or len(security.code) != 6:
+                event_day = _date_value(str(row.trading_date)) or _date_value(str(row.trading_date_value))
+                exchange = (row.market or "").upper()
+                if (
+                    event_day is None
+                    or event_day not in requested
+                    or exchange not in {"SH", "SZ"}
+                    or len(row.code or "") != 6
+                ):
                     continue
+                security = Security("SH" if exchange == "SH" else "SZ", row.code)
                 if row.status not in {"limit_up", "broken"}:
                     continue
                 events.append(
@@ -267,9 +272,6 @@ class EltdxMarketCapability(MarketCapability):
             evidence = replace(evidence, received_at=received_at, trading_date=received_at.astimezone(BEIJING).date())
         actual_open = number(getattr(raw, "open_price", None), price=True)
         opening = actual_open if evidence.received_at.astimezone(BEIJING).time() >= time(9, 25) else None
-        auction_amount = number(getattr(raw, "open_amount_yuan", None))
-        if evidence.received_at.astimezone(BEIJING).time() < time(9, 25):
-            auction_amount = None
         previous = number(getattr(raw, "pre_close_price", None), price=True)
         last = number(getattr(raw, "last_price", None), price=True)
         pct = (last / previous - 1) * 100 if previous and last else None
@@ -292,8 +294,6 @@ class EltdxMarketCapability(MarketCapability):
             volume_shares=lots * 100 if lots is not None else None,
             amount=number(getattr(raw, "amount", None)),
             problems=tuple(issues),
-            auction_price=opening,
-            auction_amount=auction_amount,
         )
 
     def quote(self, security: Security, deadline: datetime, *, stop: StopSignal | None = None) -> Quote:
@@ -371,8 +371,19 @@ class EltdxMarketCapability(MarketCapability):
                         continue
                     name, ordinary, issues = names.get(security, (None, None, []))
                     quote = self._snapshot(security, records[security], name, ordinary, issues, received_at)
+                    code = symbol(security)
+                    if {"auction_price", "auction_amount"}.intersection(fields) and quote.open is not None:
+                        auction = budget.read(lambda code=code: self._client.auctions.series(code))
+                        check_identity(auction, security)
+                        final = next((point for point in reversed(auction.points) if point.time_seconds == 33900), None)
+                        if auction.trading_date == day and final and number(final.price, price=True) == quote.open:
+                            quote = replace(
+                                quote,
+                                auction_price=quote.open,
+                                auction_amount=number(getattr(records[security], "open_amount_yuan", None)),
+                            )
                     if "main_net_inflow" in fields and received_at.astimezone(BEIJING).time() >= time(9, 30):
-                        flow = budget.read(lambda code=symbol(security): self._client.money_flow.daily(code))
+                        flow = budget.read(lambda code=code: self._client.money_flow.daily(code))
                         if getattr(flow, "full_code", None) == symbol(security):
                             today = next((row for row in flow.records if row.date == day), None)
                             if today is not None:
@@ -500,6 +511,21 @@ class EltdxMarketCapability(MarketCapability):
                             name=name,
                             ordinary_a_share=ordinary,
                         )
+            if "dragon_dates" in fields:
+                for security, entry in list(result.items()):
+                    if not isinstance(entry, SecurityFacts):
+                        continue
+                    response = budget.read(
+                        lambda code=security.code: self._client.f10.trading_report(code, section="dragon_board")
+                    )
+                    if not response.ok:
+                        raise Rejected(Problem("read_failed", "龙虎榜读取失败。"))
+                    dates = frozenset(
+                        parsed
+                        for row in (response.tables[0].rows if response.tables else ())
+                        if (parsed := _date_value(str(row.get("rq")))) is not None and parsed < day
+                    )
+                    result[security] = replace(entry, dragon_dates=dates, dragon_stamp=self._stamp())
             if need_industry:
                 for security, entry in list(result.items()):
                     if not isinstance(entry, SecurityFacts):
