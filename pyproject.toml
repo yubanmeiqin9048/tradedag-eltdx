@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 license-files = ["third_party/*.txt"]
 dependencies = [
-  "eltdx>=3.3.5,<4",
+  "eltdx>=3.3.8,<4",
 ]
 
 [project.optional-dependencies]

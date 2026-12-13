@@ -41,7 +41,7 @@ class EltdxPlugin(Plugin):
     version: ClassVar[str] = "1.1.0"
     framework_version: ClassVar[int] = 1
     capabilities: ClassVar[dict[str, int]] = {"market": 1, "sources": 1}
-    dependencies: ClassVar[tuple[str, ...]] = ("eltdx>=3.3.5,<4",)
+    dependencies: ClassVar[tuple[str, ...]] = ("eltdx>=3.3.8,<4",)
 
     def __init__(
         self,
