@@ -1,5 +1,5 @@
 """
-Eltdx 行情能力对象（v1）：负责分批、分页、涨跌停推算、串行请求槽与网络错误重试，返回标准数据模型。
+Eltdx 行情能力对象（v2）：负责分批、分页、涨跌停推算、串行请求槽与网络错误重试，返回标准数据模型。
 """
 
 from dataclasses import replace
@@ -13,6 +13,8 @@ from app.plugin_api import (
     Clock,
     History,
     InputSpec,
+    LimitEvent,
+    LimitEvents,
     Problem,
     Quote,
     Rejected,
@@ -27,7 +29,7 @@ from .values import BEIJING, Cache, check_identity, make_stamp, number, symbol
 
 type Prices = tuple[Decimal | None, Decimal | None]
 
-_FINANCE_FIELDS = {"circulating_shares", "total_shares"}
+_FINANCE_FIELDS = {"circulating_shares", "total_shares", "listing_date"}
 _LIMIT_FIELDS = {"upper_limit", "lower_limit"}
 _ADJUST = {"none": "none", "forward": "qfq", "backward": "hfq"}
 _CENT = Decimal("0.01")
@@ -122,9 +124,22 @@ def _bar(raw: Any, start: datetime, end: datetime, complete: bool) -> Bar:
     )
 
 
+def _date_value(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value[:10])
+        except ValueError:
+            return None
+    return None
+
+
 class EltdxMarketCapability(MarketCapability):
     """
-    基于 `eltdx` 同步客户端的行情能力 v1 实现；所有 SDK 调用在同一请求槽串行执行并按预算重试一次。
+    基于 `eltdx` 同步客户端的行情能力 v2 实现；所有 SDK 调用在同一请求槽串行执行并按预算重试一次。
     """
 
     def __init__(
@@ -153,6 +168,48 @@ class EltdxMarketCapability(MarketCapability):
 
     def _stamp(self, source_time: datetime | None = None) -> Stamp:
         return make_stamp(self.clock, source_time, source=self._source)
+
+    def limit_events(
+        self, days: tuple[date, ...], as_of: datetime, deadline: datetime, *, stop: StopSignal | None = None
+    ) -> LimitEvents:
+        """
+        读取明确日期的涨停事件；当前上游不提供完整日期清单，因此不声明名单完整。
+        """
+        selected = tuple(sorted(set(days)))
+        if not selected:
+            return LimitEvents(self._stamp(), frozenset(), ())
+
+        def collect(budget: Budget) -> LimitEvents:
+            response = budget.read(
+                lambda: self._client.f10.limit_up_down_list(selected[0], selected[-1])
+            )
+            if not response.ok:
+                raise Rejected(Problem("read_failed", "逐日涨停事件读取失败。"))
+            requested = set(selected)
+            events = []
+            for row in response.rows:
+                event_day = row.trade_date
+                if isinstance(event_day, str):
+                    event_day = date.fromisoformat(event_day[:10]) if "-" in event_day else date(
+                        int(event_day[:4]), int(event_day[4:6]), int(event_day[6:8])
+                    )
+                security = Security((row.market or "").upper(), row.code or "")
+                if event_day not in requested or security.market not in {"SH", "SZ"} or len(security.code) != 6:
+                    continue
+                if row.status not in {"limit_up", "broken"}:
+                    continue
+                events.append(
+                    LimitEvent(
+                        security,
+                        event_day,
+                        "sealed" if row.status == "limit_up" else "broken",
+                        number(row.seal_amount),
+                        row.broken_count,
+                    )
+                )
+            return LimitEvents(self._stamp(), frozenset(), tuple(events))
+
+        return self._slot.run(deadline, collect, stop=stop)
 
     def _codes(self, market: str, day: date, budget: Budget) -> dict[str, list[Any]]:
         key = (market, day)
@@ -210,6 +267,9 @@ class EltdxMarketCapability(MarketCapability):
             evidence = replace(evidence, received_at=received_at, trading_date=received_at.astimezone(BEIJING).date())
         actual_open = number(getattr(raw, "open_price", None), price=True)
         opening = actual_open if evidence.received_at.astimezone(BEIJING).time() >= time(9, 25) else None
+        auction_amount = number(getattr(raw, "open_amount_yuan", None))
+        if evidence.received_at.astimezone(BEIJING).time() < time(9, 25):
+            auction_amount = None
         previous = number(getattr(raw, "pre_close_price", None), price=True)
         last = number(getattr(raw, "last_price", None), price=True)
         pct = (last / previous - 1) * 100 if previous and last else None
@@ -232,6 +292,8 @@ class EltdxMarketCapability(MarketCapability):
             volume_shares=lots * 100 if lots is not None else None,
             amount=number(getattr(raw, "amount", None)),
             problems=tuple(issues),
+            auction_price=opening,
+            auction_amount=auction_amount,
         )
 
     def quote(self, security: Security, deadline: datetime, *, stop: StopSignal | None = None) -> Quote:
@@ -308,7 +370,19 @@ class EltdxMarketCapability(MarketCapability):
                         result[security] = _missing(security)
                         continue
                     name, ordinary, issues = names.get(security, (None, None, []))
-                    result[security] = self._snapshot(security, records[security], name, ordinary, issues, received_at)
+                    quote = self._snapshot(security, records[security], name, ordinary, issues, received_at)
+                    if "main_net_inflow" in fields and received_at.astimezone(BEIJING).time() >= time(9, 30):
+                        flow = budget.read(lambda code=symbol(security): self._client.money_flow.daily(code))
+                        if getattr(flow, "full_code", None) == symbol(security):
+                            today = next((row for row in flow.records if row.date == day), None)
+                            if today is not None:
+                                source_time = getattr(today, "source_time", None)
+                                quote = replace(
+                                    quote,
+                                    main_net_inflow=number(today.main_net),
+                                    flow_stamp=self._stamp(source_time),
+                                )
+                    result[security] = quote
             return result
 
         return self._slot.run(deadline, collect, stop=stop)
@@ -382,6 +456,7 @@ class EltdxMarketCapability(MarketCapability):
             return {}
         financial = bool(set(fields) & _FINANCE_FIELDS)
         need_name = "name" in fields
+        need_industry = "industry" in fields
 
         def collect(budget: Budget) -> dict[Security, SecurityFacts | Problem]:
             day = self.clock.now().astimezone(BEIJING).date()
@@ -410,6 +485,7 @@ class EltdxMarketCapability(MarketCapability):
                             circulating_shares=number(raw.circulating_shares, price=True),
                             total_shares=number(raw.total_shares, price=True),
                             finance_stamp=evidence,
+                            listing_date=_date_value(getattr(raw, "ipo_date", None)),
                         )
             else:
                 for security in securities:
@@ -423,6 +499,23 @@ class EltdxMarketCapability(MarketCapability):
                             stamp=self._stamp(),
                             name=name,
                             ordinary_a_share=ordinary,
+                        )
+            if need_industry:
+                for security, entry in list(result.items()):
+                    if not isinstance(entry, SecurityFacts):
+                        continue
+                    response = budget.read(lambda code=security.code: self._client.f10.stock_industry_rank(code))
+                    if not response.ok:
+                        raise Rejected(Problem("read_failed", "行业资料读取失败。"))
+                    row = next((row for table in response.tables for row in table.rows if row.get("hy_name")), None)
+                    if row is None:
+                        continue
+                    else:
+                        evidence = self._stamp()
+                        result[security] = replace(
+                            entry,
+                            stamp=evidence,
+                            industry=str(row["hy_name"]).strip() or None,
                         )
             return result
 

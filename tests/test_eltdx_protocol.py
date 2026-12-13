@@ -2,7 +2,7 @@
 验证 Eltdx 协议细节：单位换算、涨跌停推算、目录分页与缓存、盘口/停牌/财务读取、单槽串行与连接复用。
 """
 
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 from threading import Event, Thread, get_ident
 from types import SimpleNamespace as Row
@@ -82,6 +82,22 @@ def test_financial_facts_are_opt_in_and_not_zero_filled() -> None:
         client.corporate.finance_batch.return_value = Row(records=[record(circulating_shares=0, total_shares=0)])
         missing = cap.facts(STOCK, END, financial=True)
         assert missing.circulating_shares is missing.total_shares is None
+    finally:
+        plugin.close()
+
+
+def test_batch_facts_preserve_listing_date_and_evidence() -> None:
+    client = sdk()
+    listed = date(1991, 4, 3)
+    client.corporate.finance_batch.return_value = Row(
+        records=[record(ipo_date=listed, circulating_shares=120000, total_shares=200000)]
+    )
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        entry = cap.facts_many((STOCK,), END, fields=("listing_date",))[STOCK]
+        assert not isinstance(entry, Problem)
+        assert entry.listing_date == listed
+        assert entry.finance_stamp is not None and entry.finance_stamp.trading_date == START.date()
     finally:
         plugin.close()
 

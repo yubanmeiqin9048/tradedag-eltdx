@@ -40,7 +40,7 @@ class EltdxPlugin(Plugin):
     name: ClassVar[str] = "Eltdx 行情与选股"
     version: ClassVar[str] = "1.1.0"
     framework_version: ClassVar[int] = 1
-    capabilities: ClassVar[dict[str, int]] = {"market": 1, "sources": 1}
+    capabilities: ClassVar[dict[str, int]] = {"market": 2, "sources": 1}
     dependencies: ClassVar[tuple[str, ...]] = ("eltdx>=3.3.8,<4",)
 
     def __init__(
