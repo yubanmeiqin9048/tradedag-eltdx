@@ -511,21 +511,6 @@ class EltdxMarketCapability(MarketCapability):
                             name=name,
                             ordinary_a_share=ordinary,
                         )
-            if "dragon_dates" in fields:
-                for security, entry in list(result.items()):
-                    if not isinstance(entry, SecurityFacts):
-                        continue
-                    response = budget.read(
-                        lambda code=security.code: self._client.f10.trading_report(code, section="dragon_board")
-                    )
-                    if not response.ok:
-                        raise Rejected(Problem("read_failed", "龙虎榜读取失败。"))
-                    dates = frozenset(
-                        parsed
-                        for row in (response.tables[0].rows if response.tables else ())
-                        if (parsed := _date_value(str(row.get("rq")))) is not None and parsed < day
-                    )
-                    result[security] = replace(entry, dragon_dates=dates, dragon_stamp=self._stamp())
             if need_industry:
                 for security, entry in list(result.items()):
                     if not isinstance(entry, SecurityFacts):
