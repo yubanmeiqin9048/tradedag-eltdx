@@ -67,28 +67,58 @@ def _cents(value: Decimal) -> Decimal:
     return value.quantize(_CENT, ROUND_HALF_UP)
 
 
-def _derived(security: Security, name: str | None, ordinary: bool | None, previous: Decimal | None) -> Prices:
+def _ratio(security: Security, name: str | None, ordinary: bool | None, day: date, *, historical: bool) -> int | None:
     """
-    普通 A 股按交易所昨收参考价与板块幅度推算涨跌停，ST 同板块幅度；新股、未股改、含“退”或名称未知不推算。
-
-    :param security: 证券身份。
-    :param name: 目录证券名称。
-    :param ordinary: 是否普通 A 股。
-    :param previous: 昨收参考价（元）。
-    :return: `(涨停价, 跌停价)`，不推算时为 `(None, None)`。
+    按目标日适用的板块规则取百分比。主板风险警示比例统一前，当前简称不能证明历史风险状态。
     """
     label = (name or "").strip().upper()
     risk = label.startswith(("ST", "*ST"))
-    if (
-        previous is None
-        or ordinary is not True
-        or not label
-        or "退" in label
-        or (not risk and label.startswith(("N", "C", "S")))
-    ):
+    if ordinary is not True or not label or "退" in label or (not risk and label.startswith(("N", "C", "S"))):
+        return None
+    if security.code.startswith("688"):
+        return 20
+    if security.code.startswith(("300", "301")):
+        return 20 if day >= date(2020, 8, 24) else None
+    if day < date(2026, 7, 6):
+        if historical:
+            return None
+        return 5 if risk else 10
+    return 10
+
+
+def _derived(previous: Decimal | None, ratio: int | None) -> Prices:
+    if ratio is None or previous is None or not previous.is_finite() or previous <= 0:
         return None, None
-    ratio = Decimal(20 if security.code.startswith(("688", "300", "301")) else 10)
-    return _cents(previous * (100 + ratio) / 100), _cents(previous * (100 - ratio) / 100)
+    upper = max(previous + _CENT, _cents(previous * (100 + ratio) / 100))
+    lower = max(_CENT, min(previous - _CENT, _cents(previous * (100 - ratio) / 100)))
+    return upper, lower
+
+
+def _reference(previous: Decimal, changes: list[Any]) -> Decimal | None:
+    """
+    每十股派息、配股价、送转及配股按上游顺序调整。缺失或非法参数不能当作无权益变动。
+    """
+    for row in changes:
+        values = [number(getattr(row, key, None)) for key in ("c1_value", "c2_value", "c3_value", "c4_value")]
+        if any(v is None or not v.is_finite() or v < 0 for v in values):
+            return None
+        cash, price, bonus, rights = (v for v in values if v is not None)
+        previous = (previous * 10 - cash + price * rights) / (10 + bonus + rights)
+    return _cents(previous)
+
+
+def _valid_bar(bar: Bar) -> bool:
+    prices = (bar.open, bar.high, bar.low, bar.close)
+    if any(p is None or not p.is_finite() or p <= 0 or p != _cents(p) for p in prices):
+        return False
+    assert bar.open is not None and bar.high is not None and bar.low is not None and bar.close is not None
+    return (
+        bar.complete
+        and bar.volume_shares is not None
+        and bar.volume_shares.is_finite()
+        and bar.volume_shares > 0
+        and bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high
+    )
 
 
 def _interval(raw: Any, period: str) -> tuple[datetime, datetime]:
@@ -262,6 +292,114 @@ class EltdxMarketCapability(MarketCapability):
 
         return self._slot.run(deadline, collect, stop=stop)
 
+    def closing_limits(
+        self,
+        security: Security,
+        days: tuple[date, ...],
+        sessions: tuple[date, ...],
+        as_of: datetime,
+        deadline: datetime,
+        *,
+        stop: StopSignal | None = None,
+    ) -> LimitEvents | None:
+        """
+        按已收盘交易日逐股补齐封板状态。使用连续的不复权日线、上市日和权益记录，保留实际推算依据。
+        """
+        from app.plugin_api.market import LimitBasis
+
+        code = symbol(security)
+        cutoff = min(as_of, self.clock.now()).astimezone(BEIJING)
+        wanted = set(days)
+        indexes = [
+            i
+            for i, day in enumerate(sessions)
+            if i >= 5 and day in wanted and datetime.combine(day, time(15), BEIJING) <= cutoff
+        ]
+        if not indexes:
+            return None
+
+        def collect(budget: Budget) -> LimitEvents | None:
+            name, ordinary = self._security_info(security, self.clock.now().astimezone(BEIJING).date(), budget)
+            finance = budget.read(lambda: self._client.corporate.finance_batch([code], on_missing="skip"))
+            if len(finance.records) != 1:
+                return None
+            listing = _date_value(getattr(_one(finance.records, security), "ipo_date", None))
+            if listing is None:
+                return None
+            eligible = [i for i in indexes if listing <= sessions[i - 5]]
+            if not eligible:
+                return None
+            changes = budget.read(lambda: self._client.corporate.capital_changes(code))
+            if changes is None:
+                return None
+            check_identity(changes, security)
+            actions: dict[date, list[Any]] = {}
+            for change in changes.records:
+                if change.category_raw == 1:
+                    check_identity(change, security)
+                    if change.date is None:
+                        return None
+                    actions.setdefault(change.date, []).append(change)
+            bars = self._daily_bars(security, sessions[eligible[0] - 1], cutoff, budget)
+            basis = []
+            events = []
+            for i in eligible:
+                day = sessions[i]
+                ratio = _ratio(security, name, ordinary, day, historical=True)
+                before = bars.get(sessions[i - 1])
+                current = bars.get(day)
+                if ratio is None or before is None or current is None or before.close is None:
+                    continue
+                if not _valid_bar(before) or not _valid_bar(current):
+                    continue
+                daily_actions = actions.get(day, [])
+                reference = _reference(before.close, daily_actions)
+                upper, lower = _derived(reference, ratio)
+                if reference is None or upper is None or lower is None:
+                    continue
+                assert current.high is not None and current.low is not None and current.close is not None
+                if current.high > upper or current.low < lower:
+                    continue
+                status = "sealed" if current.close == upper else "unsealed"
+                events.append(LimitEvent(security, day, status))
+                basis.append(
+                    LimitBasis(
+                        security, day, sessions[i - 1], reference, ratio, upper, current.close, bool(daily_actions)
+                    )
+                )
+            return LimitEvents(replace(self._stamp(), limit_basis=tuple(basis)), frozenset(), tuple(events))
+
+        return self._slot.run(deadline, collect, stop=stop)
+
+    def _daily_bars(self, security: Security, first: date, cutoff: datetime, budget: Budget) -> dict[date, Bar]:
+        code = symbol(security)
+        offset = 0
+        bars: dict[date, Bar] = {}
+        span = (self.clock.now().astimezone(BEIJING).date() - first).days + 1
+        while offset < span:
+            count = min(800, span - offset)
+            page = budget.read(
+                lambda start=offset, n=count: self._client.bars.get(
+                    code, period="day", adjust="none", start=start, count=n, all_pages=False, bar_time="start"
+                )
+            )
+            check_identity(page, security)
+            if not page.bars:
+                break
+            for raw in reversed(page.bars):
+                start, end = _interval(raw, "day")
+                day = start.date()
+                if day < first:
+                    return bars
+                if end <= cutoff:
+                    if day in bars:
+                        raise Rejected(Problem("missing_input", "日线日期重复。", subject=security))
+                    bars[day] = _bar(raw, start, end, True)
+            offset += len(page.bars)
+            if first in bars or len(page.bars) < count:
+                break
+        return bars
+
     def _codes(self, market: str, day: date, budget: Budget) -> dict[str, list[Any]]:
         key = (market, day)
         cached = self._directory.get(key)
@@ -321,7 +459,7 @@ class EltdxMarketCapability(MarketCapability):
         previous = number(getattr(raw, "pre_close_price", None), price=True)
         last = number(getattr(raw, "last_price", None), price=True)
         pct = (last / previous - 1) * 100 if previous and last else None
-        upper, lower = _derived(security, name, ordinary, previous)
+        upper, lower = _derived(previous, _ratio(security, name, ordinary, evidence.trading_date, historical=False))
         lots = number(getattr(raw, "total_hand", None))
         return Quote(
             security,

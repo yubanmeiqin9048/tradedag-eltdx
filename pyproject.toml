@@ -1,6 +1,6 @@
 [project]
 name = "tradedag-eltdx"
-version = "1.1.0"
+version = "1.2.0"
 description = "TradeDAG Eltdx 行情与选股来源插件"
 readme = "README.md"
 requires-python = ">=3.12"
