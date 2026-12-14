@@ -13,6 +13,31 @@ from app.plugin_api import Problem, Quote, Rejected, Security
 from helpers import END, START, STOCK, Clock, bar, load_transport_module, open_capability, record, sdk
 
 
+def test_dragon_board_date_coverage_and_duplicates() -> None:
+    client = sdk()
+    plugin, cap = open_capability(Clock(), client)
+    day = START.date() - timedelta(days=1)
+    try:
+        assert cap.dragon_board(START.date(), START, END).members is None
+        client.f10.call.assert_not_called()
+        rows = [{"sc": 0, "code": "002685"}, {"sc": 1, "code": "688066"}] * 2 + [
+            {"sc": 2, "code": "920001"},
+            {"sc": 1, "code": "113060"},
+        ]
+        response = Row(ok=True, tables=[Row(rows=rows), Row(rows=[{"mxt": day.isoformat()}])])
+        client.f10.call.return_value = response
+        assert cap.dragon_board(day, START, END).members == {Security("SH", "688066"), Security("SZ", "002685")}
+        client.f10.call.assert_called_once_with("CWServ.tdxsj_lhbd_lhbzl", params=["0", day.isoformat(), "1"])
+        for partial in [rows[:1], []]:
+            response.tables[0].rows = partial
+            assert cap.dragon_board(day, START, END).members is None
+        response.tables[1].rows = [{"mxt": "2020-01-02"}]
+        with pytest.raises(Rejected):
+            cap.dragon_board(day, START, END)
+    finally:
+        plugin.close()
+
+
 def test_daily_events_exclude_unclosed_dates_and_do_not_certify_absence() -> None:
     client = sdk()
     day = START.date() - timedelta(days=1)

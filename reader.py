@@ -22,7 +22,7 @@ from app.plugin_api import (
     SecurityFacts,
     Stamp,
 )
-from app.plugin_api.market import MarketCapability, StopSignal
+from app.plugin_api.market import DragonBoard, MarketCapability, StopSignal
 
 from .transport import Budget, EltdxErrorTypes, RequestSlot
 from .values import BEIJING, Cache, check_identity, make_stamp, number, symbol
@@ -168,6 +168,52 @@ class EltdxMarketCapability(MarketCapability):
 
     def _stamp(self, source_time: datetime | None = None) -> Stamp:
         return make_stamp(self.clock, source_time, source=self._source)
+
+    def dragon_board(
+        self, day: date, as_of: datetime, deadline: datetime, *, stop: StopSignal | None = None
+    ) -> DragonBoard:
+        """
+        按指定日期读取沪深龙虎榜；只有两市都有有效记录时才接受整张名单。
+        """
+        cutoff = min(as_of, self.clock.now()).astimezone(BEIJING)
+        if datetime.combine(day, time(15), BEIJING) > cutoff:
+            return DragonBoard(self._stamp(), day, None)
+
+        def collect(budget: Budget) -> DragonBoard:
+            response = budget.read(
+                lambda: self._client.f10.call("CWServ.tdxsj_lhbd_lhbzl", params=["0", day.isoformat(), "1"])
+            )
+            if (
+                not response.ok
+                or len(response.tables) < 2
+                or len(response.tables[1].rows) != 1
+                or response.tables[1].rows[0].get("mxt") != day.isoformat()
+            ):
+                raise Rejected(Problem("read_failed", "龙虎榜回包无效或交易日期不符。"))
+            members: set[Security] = set()
+            for row in response.tables[0].rows:
+                market, code = row.get("sc"), row.get("code")
+                if (
+                    type(market) is not int
+                    or market not in (0, 1, 2)
+                    or not isinstance(code, str)
+                    or len(code) != 6
+                    or not code.isascii()
+                    or not code.isdigit()
+                ):
+                    raise Rejected(Problem("read_failed", "龙虎榜证券标识无效。"))
+                if market == 2 or code.startswith(("11", "12")):
+                    continue
+                if market == 1 and code.startswith(("60", "68")):
+                    members.add(Security("SH", code))
+                elif market == 0 and code.startswith(("00", "30")):
+                    members.add(Security("SZ", code))
+                else:
+                    raise Rejected(Problem("read_failed", "龙虎榜证券与市场不匹配。"))
+            covered = {member.market for member in members} == {"SH", "SZ"}
+            return DragonBoard(self._stamp(), day, frozenset(members) if covered else None)
+
+        return self._slot.run(deadline, collect, stop=stop)
 
     def limit_events(
         self, days: tuple[date, ...], as_of: datetime, deadline: datetime, *, stop: StopSignal | None = None
