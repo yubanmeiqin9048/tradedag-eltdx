@@ -230,9 +230,23 @@ def test_auxiliary_facts_st_flag_and_legacy_suspension_bit() -> None:
         result = cap.facts(STOCK, END)
         assert (result.name, result.ordinary_a_share, result.st, result.suspended) == ("*ST样本", True, True, True)
 
+        for status_raw, expected in (
+            (0x8020, True),
+            (0xC020, True),
+            (0x0E74, False),  # 深市非连续竞价间歇期低六位 0x34（虽含 0x20 位但不停牌）
+            (0x13B4, False),  # 深市非连续竞价间歇期低六位 0x34
+            (0x01F5, False),  # 深市非连续竞价间歇期低六位 0x35
+            (0x0036, False),  # 深市非连续竞价间歇期低六位 0x36
+            (0x0E4C, False),  # 连续竞价正常交易低六位 0x0c
+            (0x164D, False),  # 连续竞价正常交易低六位 0x0d
+            (0x8000, False),  # 非停牌位 0x00
+        ):
+            client.quotes.legacy.return_value = [record(trading_status_raw=status_raw)]
+            assert cap.facts(STOCK, END).suspended is expected
+
         client.quotes.legacy.return_value = []
         assert cap.facts(STOCK, END).suspended is None
-        assert client.codes.list.call_count == 2 and client.quotes.legacy.call_count == 2
+        assert client.codes.list.call_count == 2 and client.quotes.legacy.call_count == 11
 
         clock.at += timedelta(days=3)
         client.codes.list.return_value = []

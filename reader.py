@@ -167,6 +167,15 @@ def _date_value(value: Any) -> date | None:
     return None
 
 
+def _is_suspended(bits: int | None) -> bool | None:
+    """
+    按 `0x053e` 交易状态字低六位判定停牌；深市非连续竞价间歇期低六位为 `0x34`–`0x36`（含 `0x20` 位），不能误判为停牌。
+    """
+    if bits is None:
+        return None
+    return (bits & 0x3F) == 0x20
+
+
 class EltdxMarketCapability(MarketCapability):
     """
     基于 `eltdx` 同步客户端的行情能力 v2 实现；所有 SDK 调用在同一请求槽串行执行并按预算重试一次。
@@ -610,9 +619,7 @@ class EltdxMarketCapability(MarketCapability):
             bits = getattr(raw, "trading_status_raw", None)
             evidence = self._stamp(getattr(raw, "source_time", None))
             st = name.upper().startswith(("ST", "*ST", "SST", "S*ST")) if name else None
-            result = SecurityFacts(
-                security, evidence, name, ordinary, st, bool(bits & 0x20) if bits is not None else None
-            )
+            result = SecurityFacts(security, evidence, name, ordinary, st, _is_suspended(bits))
             if financial:
                 page = budget.read(lambda: self._client.corporate.finance_batch([code]))
                 finance = _one(page.records, security)
