@@ -1,5 +1,5 @@
 """
-Eltdx 行情能力对象（v2）：负责分批、分页、涨跌停推算、串行请求槽与网络错误重试，返回标准数据模型。
+Eltdx 行情能力对象（v3）：负责分批、分页、涨跌停推算、串行请求槽与网络错误重试，返回标准数据模型。
 """
 
 from dataclasses import replace
@@ -22,7 +22,7 @@ from app.plugin_api import (
     SecurityFacts,
     Stamp,
 )
-from app.plugin_api.market import DragonBoard, MarketCapability, StopSignal
+from app.plugin_api.market import AuctionResult, AuctionSession, DragonBoard, MarketCapability, StopSignal
 
 from .transport import Budget, EltdxErrorTypes, RequestSlot
 from .values import BEIJING, Cache, check_identity, make_stamp, number, symbol
@@ -52,14 +52,17 @@ def _one(records: Any, security: Security) -> Any:
 
 def _levels(rows: Any) -> tuple[BookLevel, ...]:
     result = []
-    for rank, row in enumerate(rows, 1):
+    for rank, row in enumerate(rows[:5], 1):
         price = number(row.price, price=True)
         lots = number(row.volume)
-        if not price and not lots:
+        if price is None and lots == 0:
             continue
-        if not price or not lots:
+        if price is None or not price.is_finite() or price <= 0 or lots is None or not lots.is_finite() or lots < 0:
             raise ValueError("档位价量不完整。")
-        result.append(BookLevel(rank, price, lots * 100))
+        shares = lots * 100
+        if shares != shares.to_integral_value():
+            raise ValueError("盘口数量必须为整数股。")
+        result.append(BookLevel(rank, price, shares))
     return tuple(result)
 
 
@@ -489,6 +492,57 @@ class EltdxMarketCapability(MarketCapability):
             problems=tuple(issues),
         )
 
+    def auction(
+        self,
+        security: Security,
+        day: date,
+        session: AuctionSession,
+        deadline: datetime,
+        *,
+        stop: StopSignal | None = None,
+    ) -> AuctionResult:
+        """
+        仅从当日成交明细核实指定场次的正式成交，成交手数转为股数。
+        """
+        return self._slot.run(deadline, lambda budget: self._auction(security, day, session, budget), stop=stop)
+
+    def _auction(self, security: Security, day: date, session: AuctionSession, budget: Budget) -> AuctionResult:
+        code = symbol(security)
+        now = self.clock.now().astimezone(BEIJING)
+        at = datetime.combine(day, time(9, 25) if session == "open" else time(15), BEIJING)
+        if day != now.date() or now < at:
+            raise Rejected(Problem("missing_input", "仅可核实当日已结束的竞价。", subject=security))
+        page = budget.read(lambda: self._client.trades.today(code))
+        check_identity(page, security)
+        start = 0
+        for _ in range(99):
+            if session != "open" or page.opening_matches or not 0 < page.count == page.request_count:
+                break
+            if page.trading_date not in (None, day) or page.start != start:
+                break
+            start += page.count
+            page = budget.read(lambda start=start: self._client.trades.today(code, start=start))
+            check_identity(page, security)
+        records = page.opening_matches if session == "open" else page.actual_trades
+        matches = [row for row in records if row.time_minutes == at.hour * 60 + at.minute]
+        if (
+            len(matches) != 1
+            or page.trading_date not in (None, day)
+            or matches[0].trade_datetime not in (None, at)
+            or (page.trading_date is None and matches[0].trade_datetime is None)
+        ):
+            problem = Problem("missing_input", "当日明细无法核实唯一的最终竞价成交。", subject=security)
+            return AuctionResult(security, self._stamp(), session, None, None, problem)
+        tick = matches[0]
+        price = number(tick.price, price=True)
+        if price is not None and (not price.is_finite() or price <= 0):
+            price = None
+        shares = tick.volume * 100 if type(tick.volume) is int and tick.volume >= 0 else None
+        problem = None
+        if price is None or shares is None:
+            problem = Problem("missing_input", "正式竞价成交的价量不完整。", subject=security)
+        return AuctionResult(security, self._stamp(at), session, price, shares, problem)
+
     def quote(self, security: Security, deadline: datetime, *, stop: StopSignal | None = None) -> Quote:
         """
         原生读取单只证券快照、涨跌停推算与五档盘口，分别保留采集依据。
@@ -510,7 +564,9 @@ class EltdxMarketCapability(MarketCapability):
             try:
                 page = budget.read(lambda: self._client.quotes.get_depth([code]))
                 depth = _one(page.records, security)
-                book = self._stamp(getattr(depth, "source_time", None))
+                book = replace(
+                    self._stamp(), identity_problem="五档仅有未解码的 update_time_raw，无可靠市场时间或序号。"
+                )
                 bids, asks = _levels(depth.buy_levels), _levels(depth.sell_levels)
             except self._soft_errors:
                 budget.remaining()
@@ -566,10 +622,8 @@ class EltdxMarketCapability(MarketCapability):
                     quote = self._snapshot(security, records[security], name, ordinary, issues, received_at)
                     code = symbol(security)
                     if {"auction_price", "auction_amount"}.intersection(fields) and quote.open is not None:
-                        auction = budget.read(lambda code=code: self._client.auctions.series(code))
-                        check_identity(auction, security)
-                        final = next((point for point in reversed(auction.points) if point.time_seconds == 33900), None)
-                        if auction.trading_date == day and final and number(final.price, price=True) == quote.open:
+                        final = self._auction(security, day, "open", budget)
+                        if final.price == quote.open:
                             quote = replace(
                                 quote,
                                 auction_price=quote.open,
