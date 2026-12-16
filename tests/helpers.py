@@ -70,7 +70,7 @@ def sdk() -> Mock:
     """
     client = Mock()
     client.quotes.get_snapshots.return_value = [record(last_price=8.4, pre_close_price=8, open_price=8.08)]
-    bids = [Row(price=8.4, volume=1.125), Row(price=0, volume=0), Row(price=8.38, volume=1)]
+    bids = [Row(price=8.4, volume=1.12), Row(price=0, volume=0), Row(price=8.38, volume=1)]
     client.quotes.get_depth.return_value = Row(records=[record(buy_levels=bids, sell_levels=[])])
     client.codes.list.return_value = [record(name="普通股", category="a_share")]
     client.codes.list.side_effect = lambda market, start=0, limit=1600: [] if start else DEFAULT

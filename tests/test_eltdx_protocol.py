@@ -91,18 +91,41 @@ def test_final_auction_uses_formal_trade_and_ignores_indicative_snapshots(
         plugin.close()
 
 
+def test_opening_auction_reads_past_a_full_page_of_later_trades() -> None:
+    client = sdk()
+    day = START.date()
+    client.trades.today.side_effect = [
+        TradePage("sz", 0, "000001", 0, 2, (_tick(571, "trade"), _tick(572, "trade")), day),
+        TradePage("sz", 0, "000001", 2, 2, (_tick(565, "opening_match"),), day),
+    ]
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        result = cap.auction(STOCK, day, "open", END)
+        assert result.price == 10 and result.shares == 8300 and result.problem is None
+        client.trades.today.assert_called_with("sz000001", start=2)
+    finally:
+        plugin.close()
+
+
 def test_auction_distinguishes_zero_from_unverifiable_trade() -> None:
     client = sdk()
     plugin, cap = open_capability(Clock(), client)
     try:
         tick = _tick(565, "opening_match", 0)
         client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (tick,))
+        undated = cap.auction(STOCK, START.date(), "open", END)
+        assert undated.price is undated.shares is None and undated.problem is not None
+        client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (tick,), START.date())
         zero = cap.auction(STOCK, START.date(), "open", END)
         assert zero.shares == 0 and zero.problem is None
-        client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (_tick(565, "auction_snapshot"),))
+        client.trades.today.return_value = TradePage(
+            "sz", 0, "000001", 0, 1800, (_tick(565, "auction_snapshot"),), START.date()
+        )
         missing = cap.auction(STOCK, START.date(), "open", END)
         assert missing.shares is None and missing.problem is not None
-        client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (_tick(565, "opening_match", -1),))
+        client.trades.today.return_value = TradePage(
+            "sz", 0, "000001", 0, 1800, (_tick(565, "opening_match", -1),), START.date()
+        )
         invalid = cap.auction(STOCK, START.date(), "open", END)
         assert invalid.price == 10 and invalid.shares is None and invalid.problem is not None
     finally:
@@ -237,6 +260,19 @@ def test_financial_response_identity_and_failures_are_checked() -> None:
         plugin.close()
 
 
+def test_depth_rejects_fractional_shares_without_truncation() -> None:
+    client = sdk()
+    depth = record(buy_levels=[Row(price=10, volume=0.015)], sell_levels=[])
+    client.quotes.get_depth.return_value = Row(records=[depth])
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        quote = cap.quote(STOCK, END)
+        assert quote.book_stamp is None and not quote.bids
+        assert any(problem.field == "bids" for problem in quote.problems)
+    finally:
+        plugin.close()
+
+
 def test_five_levels_keep_rank_zero_shares_and_unverified_market_time() -> None:
     client = sdk()
     depth = record(
@@ -270,7 +306,7 @@ def test_quote_native_responses_units_separate_stamps_and_single_retry() -> None
             5,
         )
         assert (first.upper_limit, first.lower_limit) == (Decimal("8.80"), Decimal("7.20"))
-        assert [(b.rank, b.shares) for b in first.bids] == [(1, Decimal("112.5")), (3, 100)]
+        assert [(b.rank, b.shares) for b in first.bids] == [(1, 112), (3, 100)]
         assert first.asks == () and first.book_stamp and first.stamp != first.book_stamp
         assert first.stamp.source_time is None and first.stamp.trading_date == START.date()
 

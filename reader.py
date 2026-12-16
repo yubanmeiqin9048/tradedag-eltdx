@@ -59,7 +59,10 @@ def _levels(rows: Any) -> tuple[BookLevel, ...]:
             continue
         if price is None or not price.is_finite() or price <= 0 or lots is None or not lots.is_finite() or lots < 0:
             raise ValueError("档位价量不完整。")
-        result.append(BookLevel(rank, price, lots * 100))
+        shares = lots * 100
+        if shares != shares.to_integral_value():
+            raise ValueError("盘口数量必须为整数股。")
+        result.append(BookLevel(rank, price, shares))
     return tuple(result)
 
 
@@ -503,9 +506,7 @@ class EltdxMarketCapability(MarketCapability):
         """
         return self._slot.run(deadline, lambda budget: self._auction(security, day, session, budget), stop=stop)
 
-    def _auction(
-        self, security: Security, day: date, session: AuctionSession, budget: Budget, *, formula: bool = False
-    ) -> AuctionResult:
+    def _auction(self, security: Security, day: date, session: AuctionSession, budget: Budget) -> AuctionResult:
         code = symbol(security)
         now = self.clock.now().astimezone(BEIJING)
         at = datetime.combine(day, time(9, 25) if session == "open" else time(15), BEIJING)
@@ -514,13 +515,22 @@ class EltdxMarketCapability(MarketCapability):
         page = budget.read(lambda: self._client.trades.today(code))
         check_identity(page, security)
         start = 0
-        while formula and not page.opening_matches and page.count == page.request_count:
+        for _ in range(99):
+            if session != "open" or page.opening_matches or not 0 < page.count == page.request_count:
+                break
+            if page.trading_date not in (None, day) or page.start != start:
+                break
             start += page.count
             page = budget.read(lambda start=start: self._client.trades.today(code, start=start))
             check_identity(page, security)
         records = page.opening_matches if session == "open" else page.actual_trades
         matches = [row for row in records if row.time_minutes == at.hour * 60 + at.minute]
-        if page.trading_date not in (None, day) or len(matches) != 1 or matches[0].trade_datetime not in (None, at):
+        if (
+            len(matches) != 1
+            or page.trading_date not in (None, day)
+            or matches[0].trade_datetime not in (None, at)
+            or (page.trading_date is None and matches[0].trade_datetime is None)
+        ):
             problem = Problem("missing_input", "当日明细无法核实唯一的最终竞价成交。", subject=security)
             return AuctionResult(security, self._stamp(), session, None, None, problem)
         tick = matches[0]
@@ -612,7 +622,7 @@ class EltdxMarketCapability(MarketCapability):
                     quote = self._snapshot(security, records[security], name, ordinary, issues, received_at)
                     code = symbol(security)
                     if {"auction_price", "auction_amount"}.intersection(fields) and quote.open is not None:
-                        final = self._auction(security, day, "open", budget, formula=True)
+                        final = self._auction(security, day, "open", budget)
                         if final.price == quote.open:
                             quote = replace(
                                 quote,
