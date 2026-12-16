@@ -10,6 +10,8 @@ from unittest.mock import DEFAULT, Mock
 
 import pytest
 from app.plugin_api import Problem, Quote, Rejected, Security
+from app.plugin_api.market import AuctionSession
+from eltdx.models import QuoteLevel, TradePage, TradeTick
 from helpers import END, START, STOCK, Clock, bar, load_transport_module, open_capability, record, sdk
 
 
@@ -66,12 +68,53 @@ def test_daily_events_exclude_unclosed_dates_and_do_not_certify_absence() -> Non
         plugin.close()
 
 
+def _tick(minutes: int, kind: str, lots: int = 83) -> TradeTick:
+    return TradeTick(
+        0, 0, minutes, "", None, 10.0, 10000, lots, 1, 8 if kind == "auction_snapshot" else 0, "", 0, 0, event_kind=kind
+    )
+
+
+@pytest.mark.parametrize(("session", "minutes", "kind"), [("open", 565, "opening_match"), ("close", 900, "trade")])
+def test_final_auction_uses_formal_trade_and_ignores_indicative_snapshots(
+    session: AuctionSession, minutes: int, kind: str
+) -> None:
+    client = sdk()
+    at = START.replace(hour=minutes // 60, minute=minutes % 60)
+    ticks = (_tick(minutes, "auction_snapshot", 999), _tick(minutes, kind))
+    client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, ticks, at.date())
+    plugin, cap = open_capability(Clock(at), client)
+    try:
+        result = cap.auction(STOCK, at.date(), session, at + timedelta(seconds=5))
+        assert (result.security, result.session, result.price, result.shares) == (STOCK, session, 10, 8300)
+        assert result.problem is None and result.stamp.trading_date == at.date() and result.stamp.source_time == at
+    finally:
+        plugin.close()
+
+
+def test_auction_distinguishes_zero_from_unverifiable_trade() -> None:
+    client = sdk()
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        tick = _tick(565, "opening_match", 0)
+        client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (tick,))
+        zero = cap.auction(STOCK, START.date(), "open", END)
+        assert zero.shares == 0 and zero.problem is None
+        client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (_tick(565, "auction_snapshot"),))
+        missing = cap.auction(STOCK, START.date(), "open", END)
+        assert missing.shares is None and missing.problem is not None
+        client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (_tick(565, "opening_match", -1),))
+        invalid = cap.auction(STOCK, START.date(), "open", END)
+        assert invalid.price == 10 and invalid.shares is None and invalid.problem is not None
+    finally:
+        plugin.close()
+
+
 @pytest.mark.parametrize("offset", [0, 1])
 def test_auction_and_flow_require_same_day_records(offset: int) -> None:
     client = sdk()
     day = START.date() - timedelta(days=offset)
     client.quotes.get_snapshots.return_value = [record(open_price=10, open_amount_yuan=83000)]
-    client.auctions.series.return_value = record(trading_date=day, points=[Row(time_seconds=33900, price=10)])
+    client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (_tick(565, "opening_match"),), day)
     client.money_flow.daily.return_value = Row(full_code="sz000001", records=[Row(date=day, main_net=-2400)])
     plugin, cap = open_capability(Clock(), client)
     try:
@@ -190,6 +233,26 @@ def test_financial_response_identity_and_failures_are_checked() -> None:
         with pytest.raises(Rejected) as mismatched:
             cap.facts(STOCK, END, financial=True)
         assert mismatched.value.problem.code == "read_failed"
+    finally:
+        plugin.close()
+
+
+def test_five_levels_keep_rank_zero_shares_and_unverified_market_time() -> None:
+    client = sdk()
+    depth = record(
+        buy_levels=[QuoteLevel(10 - rank / 100, rank, 0) for rank in range(1, 6)],
+        sell_levels=[QuoteLevel(10 + rank / 100, lots, 0) for rank, lots in enumerate([10, 15, 0, 8, 20])],
+        update_time_raw=9300000,
+    )
+    client.quotes.get_depth.return_value = Row(records=[depth])
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        quote = cap.quote(STOCK, END)
+        assert [row.shares for row in quote.bids] == [100, 200, 300, 400, 500]
+        assert [row.shares for row in quote.asks] == [1000, 1500, 0, 800, 2000]
+        assert quote.asks[3].rank == 4 and quote.asks[3].price == Decimal("10.03")
+        assert quote.book_stamp and quote.book_stamp.source_time is None and quote.book_stamp.sequence is None
+        assert quote.book_stamp.identity_problem
     finally:
         plugin.close()
 
