@@ -3,7 +3,7 @@ name = "tradedag-eltdx"
 version = "1.3.0"
 description = "TradeDAG Eltdx 行情与选股来源插件"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.14"
 license-files = ["third_party/*.txt"]
 dependencies = [
   "eltdx>=3.3.8,<4",
@@ -18,7 +18,7 @@ pythonpath = ["../..", "tests"]
 addopts = ["--import-mode=append"]
 
 [tool.ruff]
-target-version = "py312"
+target-version = "py314"
 line-length = 120
 
 [tool.ruff.lint]
