@@ -11,16 +11,16 @@ from unittest.mock import MagicMock, Mock, call
 
 import pytest
 from app.plugin_api import PluginContext, Security, load_plugin, normalize_config
-from app.plugin_api.sources import SOURCES_CAPABILITY_ID, ManagedSourceReader, SourceStrategy
+from app.plugin_api.sources import SOURCES_CAPABILITY_ID, SourcesCapability, SourceStrategy
 from helpers import END, PLUGIN_DIR, START, Clock
 
 
-def _start(client: Mock, board_codes: str = "") -> tuple[Any, ManagedSourceReader]:
+def _start(client: Mock, board_codes: str = "") -> tuple[Any, SourcesCapability]:
     plugin_type: Any = load_plugin(PLUGIN_DIR)
     config = normalize_config(plugin_type, {"board_codes": board_codes})
     plugin: Any = plugin_type(config, PluginContext(clock=Clock()), client=client)
     plugin.start()
-    return plugin, ManagedSourceReader(plugin.capability(SOURCES_CAPABILITY_ID))
+    return plugin, plugin.capability(SOURCES_CAPABILITY_ID)
 
 
 def test_all_market_returns_both_exchanges_and_only_supported_a_shares() -> None:
@@ -50,7 +50,6 @@ def test_all_market_returns_both_exchanges_and_only_supported_a_shares() -> None
             call("sz", start=0, limit=1600),
         ]
     finally:
-        reader.drain()
         plugin.close()
 
 
@@ -79,7 +78,6 @@ def test_incomplete_market_and_stopped_request_return_no_members() -> None:
             assert cap.read("all_a_shares", day, deadline, stop=signal).status == "failed"
         assert client.mock_calls == []
     finally:
-        reader.drain()
         plugin.close()
 
 
@@ -125,5 +123,4 @@ def test_board_pages_use_declared_total_and_preserve_security_identity(
         client.codes.list.assert_not_called()
         assert connection.execute.call_count == 2
     finally:
-        reader.drain()
         plugin.close()
