@@ -15,6 +15,11 @@ from typing import Any
 from app.plugin_api import Clock, Problem, Rejected
 from app.plugin_api.market import StopSignal
 
+try:
+    from app.plugin_api import logger
+except ImportError:  # 兼容尚未提供诊断接口的框架 v1 宿主。
+    logger = None
+
 _REQUEST_TIMEOUT = 4.0
 
 
@@ -104,6 +109,8 @@ class Budget:
                 return operation()
             except self._errors.transport_errors as exc:
                 if attempt:
+                    if logger is not None:
+                        logger.exception("eltdx.transport_failed", plugin_id="eltdx", attempt=attempt + 1)
                     if isinstance(exc, self._errors.timeout_errors):
                         raise _timeout() from None
                     raise Rejected(Problem("read_failed", "上游数据读取失败。")) from None
@@ -257,7 +264,9 @@ class RequestSlot:
                 done.set_result(value)
             except Rejected as exc:
                 done.set_exception(exc)
-            except Exception:  # noqa: BLE001  线程边界必须唤醒等待方，并屏蔽 SDK、传输及响应中的敏感信息。
+            except Exception:  # 线程边界必须唤醒等待方，并屏蔽 SDK、传输及响应中的敏感信息。
+                if logger is not None:
+                    logger.exception("eltdx.request_failed", plugin_id="eltdx")
                 done.set_exception(Rejected(Problem("read_failed", "上游响应无法读取。")))
             finally:
                 _active_budget.reset(token)
@@ -303,7 +312,7 @@ class RequestSlot:
                 self._worker = Thread(target=self._loop, name="eltdx-market-request", daemon=True)
                 self._worker.start()
             done: Future[T] = Future()
-            self._queue.put((budget, operation, done))
+            self._queue.put((budget, logger.wrap(operation) if logger is not None else operation, done))
             submitted = True
         finally:
             if not submitted:

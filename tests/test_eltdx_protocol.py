@@ -9,7 +9,7 @@ from types import SimpleNamespace as Row
 from unittest.mock import DEFAULT, Mock
 
 import pytest
-from app.plugin_api import Problem, Quote, Rejected, Security
+from app.plugin_api import Problem, Quote, Rejected, Security, logger
 from app.plugin_api.market import AuctionSession
 from eltdx.models import QuoteLevel, TradePage, TradeTick
 from helpers import END, START, STOCK, Clock, bar, load_transport_module, open_capability, record, sdk
@@ -633,17 +633,20 @@ def test_worker_thread_shuts_down_on_plugin_close() -> None:
     client.close.assert_called_once_with()
 
 
-def test_eltdx_sdk_exceptions_map_to_timeout_read_failed_and_field_problems() -> None:
+def test_eltdx_sdk_exceptions_map_to_timeout_read_failed_and_field_problems(caplog: pytest.LogCaptureFixture) -> None:
     from eltdx.exceptions import EltdxError, ResponseTimeoutError, TransportError
 
     client = sdk()
     plugin, cap = open_capability(Clock(), client)
     try:
         client.quotes.get_snapshots.side_effect = ResponseTimeoutError("timed out")
-        with pytest.raises(Rejected) as timed_out:
+        with logger.bind(run_id="first-run"), pytest.raises(Rejected) as timed_out:
             cap.quote(STOCK, END)
         assert timed_out.value.problem.code == "timeout"
         assert client.quotes.get_snapshots.call_count == 2
+        assert "eltdx.transport_failed" in caplog.text and "first-run" in caplog.text
+        assert "timed out" not in caplog.text
+        caplog.clear()
 
         client.quotes.get_snapshots.reset_mock()
         client.quotes.get_snapshots.side_effect = TransportError("socket closed")
@@ -651,6 +654,8 @@ def test_eltdx_sdk_exceptions_map_to_timeout_read_failed_and_field_problems() ->
             cap.quote(STOCK, END)
         assert failed.value.problem.code == "read_failed"
         assert client.quotes.get_snapshots.call_count == 2
+        assert "TransportError" in caplog.text and "first-run" not in caplog.text
+        assert "socket closed" not in caplog.text
 
         client.quotes.get_snapshots.side_effect = None
         client.quotes.get_depth.side_effect = EltdxError("depth failed")
