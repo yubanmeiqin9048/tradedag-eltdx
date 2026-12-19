@@ -1,7 +1,3 @@
-"""
-验证 Eltdx 批量协议规则：80 股分批、成员缺失隔离、目录与盘口按需读取、截止控制及财务批量字段。
-"""
-
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace

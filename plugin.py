@@ -1,7 +1,3 @@
-"""
-Eltdx 插件容器，在 `start()` 惰性导入 SDK 并为行情和选股来源准备能力对象。
-"""
-
 import re
 from typing import Any, ClassVar
 
@@ -32,10 +28,6 @@ def _valid_endpoint(value: str) -> bool:
 
 
 class EltdxPlugin(Plugin):
-    """
-    Eltdx 源码目录插件容器，统一管理行情和选股来源的请求槽与客户端。
-    """
-
     plugin_id: ClassVar[str] = "eltdx"
     name: ClassVar[str] = "Eltdx 行情与选股"
     version: ClassVar[str] = "1.3.0"

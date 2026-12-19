@@ -1,7 +1,3 @@
-"""
-Eltdx 行情能力对象（v3）：负责分批、分页、涨跌停推算、串行请求槽与网络错误重试，返回标准数据模型。
-"""
-
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -33,6 +29,12 @@ _FINANCE_FIELDS = {"circulating_shares", "total_shares", "listing_date"}
 _LIMIT_FIELDS = {"upper_limit", "lower_limit"}
 _ADJUST = {"none": "none", "forward": "qfq", "backward": "hfq"}
 _CENT = Decimal("0.01")
+_STAR_MARKET_CODE_PREFIX = "688"
+_CHINEXT_CODE_PREFIXES = ("300", "301")
+_CHINEXT_LIMIT_REFORM_DATE = date(2020, 8, 24)
+_RISK_WARNING_LIMIT_REFORM_DATE = date(2026, 7, 6)
+_RISK_WARNING_NAME_PREFIXES = ("ST", "*ST")
+_UNPRICED_NAME_PREFIXES = ("N", "C", "S")
 
 
 def _indexed(records: Any) -> dict[Security, Any]:
@@ -75,14 +77,14 @@ def _ratio(security: Security, name: str | None, ordinary: bool | None, day: dat
     按目标日适用的板块规则取百分比。主板风险警示比例统一前，当前简称不能证明历史风险状态。
     """
     label = (name or "").strip().upper()
-    risk = label.startswith(("ST", "*ST"))
-    if ordinary is not True or not label or "退" in label or (not risk and label.startswith(("N", "C", "S"))):
+    risk = label.startswith(_RISK_WARNING_NAME_PREFIXES)
+    if ordinary is not True or not label or "退" in label or (not risk and label.startswith(_UNPRICED_NAME_PREFIXES)):
         return None
-    if security.code.startswith("688"):
+    if security.code.startswith(_STAR_MARKET_CODE_PREFIX):
         return 20
-    if security.code.startswith(("300", "301")):
-        return 20 if day >= date(2020, 8, 24) else None
-    if day < date(2026, 7, 6):
+    if security.code.startswith(_CHINEXT_CODE_PREFIXES):
+        return 20 if day >= _CHINEXT_LIMIT_REFORM_DATE else None
+    if day < _RISK_WARNING_LIMIT_REFORM_DATE:
         if historical:
             return None
         return 5 if risk else 10
@@ -99,7 +101,7 @@ def _derived(previous: Decimal | None, ratio: int | None) -> Prices:
 
 def _reference(previous: Decimal, changes: list[Any]) -> Decimal | None:
     """
-    每十股派息、配股价、送转及配股按上游顺序调整。缺失或非法参数不能当作无权益变动。
+    每十股派息、配股价、送转及配股按上游顺序调整。
     """
     for row in changes:
         values = [number(getattr(row, key, None)) for key in ("c1_value", "c2_value", "c3_value", "c4_value")]
@@ -180,10 +182,6 @@ def _is_suspended(bits: int | None) -> bool | None:
 
 
 class EltdxMarketCapability(MarketCapability):
-    """
-    基于 `eltdx` 同步客户端的行情能力 v2 实现；所有 SDK 调用在同一请求槽串行执行并按预算重试一次。
-    """
-
     def __init__(
         self,
         clock: Clock,

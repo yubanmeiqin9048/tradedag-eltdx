@@ -1,7 +1,3 @@
-"""
-Eltdx 插件本地数据边界工具：北京时区、证券身份校验、十进制单位转换、采集依据与线程安全缓存。
-"""
-
 from collections import OrderedDict
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone

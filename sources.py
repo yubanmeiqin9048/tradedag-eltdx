@@ -1,7 +1,3 @@
-"""
-从 Eltdx 读取完整的沪深普通 A 股目录及指定通达信板块的成分名单。
-"""
-
 from collections.abc import Callable
 from datetime import date, datetime
 from itertools import cycle
@@ -74,10 +70,6 @@ def native_board_reader() -> BoardReader:
 
 
 class EltdxSourcesCapability(SourcesCapability):
-    """
-    提供全市场和已配置板块的当日完整名单，使用与行情能力共用的请求槽。
-    """
-
     def __init__(
         self,
         clock: Clock,

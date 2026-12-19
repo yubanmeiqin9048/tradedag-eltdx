@@ -1,7 +1,3 @@
-"""
-Eltdx 传输与串行请求槽：惰性加载 eltdx SDK，统一管理单调预算、最多一次传输重试与常驻工作线程。
-"""
-
 import importlib
 from collections.abc import Callable
 from concurrent.futures import Future
@@ -25,10 +21,6 @@ _REQUEST_TIMEOUT = 4.0
 
 @dataclass(frozen=True)
 class EltdxErrorTypes:
-    """
-    运行期惰性解析得到的 eltdx 异常类型集合。
-    """
-
     eltdx_errors: tuple[type[BaseException], ...] = ()
     transport_errors: tuple[type[BaseException], ...] = (OSError,)
     timeout_errors: tuple[type[BaseException], ...] = (TimeoutError,)
@@ -60,6 +52,10 @@ def load_eltdx_errors(*, required: bool = True) -> EltdxErrorTypes:
 
 def _timeout() -> Rejected:
     return Rejected(Problem("timeout", "数据读取已截止。"))
+
+
+def _fail_masked(done: Future[Any]) -> None:
+    done.set_exception(Rejected(Problem("read_failed", "上游响应无法读取。")))
 
 
 class Budget:
@@ -264,10 +260,10 @@ class RequestSlot:
                 done.set_result(value)
             except Rejected as exc:
                 done.set_exception(exc)
-            except Exception:  # 线程边界必须唤醒等待方，并屏蔽 SDK、传输及响应中的敏感信息。
+            except Exception:
                 if logger is not None:
                     logger.exception("eltdx.request_failed", plugin_id="eltdx")
-                done.set_exception(Rejected(Problem("read_failed", "上游响应无法读取。")))
+                _fail_masked(done)
             finally:
                 _active_budget.reset(token)
                 self._slot.release()

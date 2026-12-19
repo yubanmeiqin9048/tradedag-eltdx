@@ -1,7 +1,3 @@
-"""
-验证 Eltdx 插件容器契约、两步生命周期、离线检查、零副作用导入与依赖边界。
-"""
-
 import ast
 import json
 import subprocess

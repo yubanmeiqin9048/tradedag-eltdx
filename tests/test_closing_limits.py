@@ -1,7 +1,3 @@
-"""
-核对历史收盘推算与当日定价共用的规则、交易日对齐、权益处理和缺失语义。
-"""
-
 from datetime import date, timedelta
 from decimal import Decimal
 from types import SimpleNamespace as Row

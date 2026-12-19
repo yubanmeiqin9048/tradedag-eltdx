@@ -1,7 +1,3 @@
-"""
-验证 Eltdx 协议细节：单位换算、涨跌停推算、目录分页与缓存、盘口/停牌/财务读取、单槽串行与连接复用。
-"""
-
 from datetime import date, timedelta
 from decimal import Decimal
 from threading import Event, Thread, get_ident

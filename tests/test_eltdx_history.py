@@ -1,7 +1,3 @@
-"""
-验证 Eltdx K 线分页协议：单页上限 800 根、`bar_time='start'`、复权映射、交易时段校验及缺根与失败区分。
-"""
-
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any, Literal

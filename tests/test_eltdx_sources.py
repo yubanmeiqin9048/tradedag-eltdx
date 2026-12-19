@@ -1,7 +1,3 @@
-"""
-通过公开插件入口验证候选名单、分页完整性及读取失败语义。
-"""
-
 from datetime import timedelta
 from struct import pack
 from threading import Event
