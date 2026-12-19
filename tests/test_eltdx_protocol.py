@@ -326,8 +326,9 @@ def test_auxiliary_facts_st_flag_and_legacy_suspension_bit() -> None:
     client.quotes.legacy.return_value = [record(trading_status_raw=0x20)]
     plugin, cap = open_capability(clock, client)
     try:
-        result = cap.facts(STOCK, END)
-        assert (result.name, result.ordinary_a_share, result.st, result.suspended) == ("*ST样本", True, True, True)
+        result = cap.facts(Security("SZ", "000001", name="旧名称"), END)
+        assert result.security.name == "*ST样本"
+        assert (result.ordinary_a_share, result.st, result.suspended) == (True, True, True)
 
         for status_raw, expected in (
             (0x8020, True),
@@ -350,8 +351,9 @@ def test_auxiliary_facts_st_flag_and_legacy_suspension_bit() -> None:
         clock.at += timedelta(days=3)
         client.codes.list.return_value = []
         client.quotes.legacy.return_value = [record(trading_status_raw=0)]
-        unknown = cap.facts(STOCK, clock.at + timedelta(minutes=1))
-        assert (unknown.name, unknown.ordinary_a_share, unknown.st, unknown.suspended) == (None, None, None, False)
+        unknown = cap.facts(result.security, clock.at + timedelta(minutes=1))
+        assert unknown.security.name is None
+        assert (unknown.ordinary_a_share, unknown.st, unknown.suspended) == (None, None, False)
     finally:
         plugin.close()
 

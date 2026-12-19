@@ -25,14 +25,17 @@ def _start(client: Mock, board_codes: str = "") -> tuple[Any, SourcesCapability]
 
 def test_all_market_returns_both_exchanges_and_only_supported_a_shares() -> None:
     client = Mock()
-    client.codes.count.side_effect = [3, 1]
+    client.codes.count.side_effect = [3, 2]
     client.codes.list.side_effect = [
         [Row(exchange="sh", code="688001", category="a_share", name=" 科创样本 ")],
         [
             Row(exchange="sh", code="510300", category="etf", name="ETF"),
             Row(exchange="sh", code="000001", category="index", name="上证指数"),
         ],
-        [Row(exchange="sz", code="300001", category="a_share", name="创业样本")],
+        [
+            Row(exchange="sz", code="300001", category="a_share", name="创业样本"),
+            Row(exchange="sz", code="000001", category="a_share", name="   "),
+        ],
     ]
     star = Security("SH", "688001")
     growth = Security("SZ", "300001")
@@ -40,8 +43,8 @@ def test_all_market_returns_both_exchanges_and_only_supported_a_shares() -> None
     try:
         result = reader.read("all_a_shares", START.date(), END)
         assert result.status == "complete"
-        assert result.members == (star, growth)
-        assert result.names == {star: "科创样本", growth: "创业样本"}
+        assert result.members == (star, growth, Security("SZ", "000001"))
+        assert [member.name for member in result.members] == ["科创样本", "创业样本", None]
         assert result.received_at == START and result.replace
         assert client.codes.count.call_args_list == [call("sh"), call("sz")]
         assert client.codes.list.call_args_list == [
@@ -118,8 +121,8 @@ def test_board_pages_use_declared_total_and_preserve_security_identity(
             assert result.status == "failed" and result.members == ()
         else:
             assert result.status == "complete"
-            assert result.names == {Security("SZ", "000001"): "深市样本", Security("SH", "600001"): "沪市样本"}
-            assert result.members == tuple(result.names)
+            assert result.members == (Security("SZ", "000001"), Security("SH", "600001"))
+            assert [member.name for member in result.members] == ["深市样本", "沪市样本"]
         client.codes.list.assert_not_called()
         assert connection.execute.call_count == 2
     finally:

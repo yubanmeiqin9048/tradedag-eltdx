@@ -19,7 +19,7 @@ _BOARD_MARKETS = {0: "SZ", 1: "SH"}
 _BOARD_PAGE_SIZE = 80
 _CODE_PAGE_SIZE = 1600
 
-type BoardReader = Callable[[str, Budget], dict[Security, str]]
+type BoardReader = Callable[[str, Budget], tuple[Security, ...]]
 
 
 def native_board_reader() -> BoardReader:
@@ -41,12 +41,12 @@ def native_board_reader() -> BoardReader:
             self.total = unpack_from("<I", body, RESP_BITMAP_SIZE)[0]
             return super().parse_response(body)
 
-    def read_board(board_code: str, budget: Budget) -> dict[Security, str]:
+    def read_board(board_code: str, budget: Budget) -> tuple[Security, ...]:
         hosts = cycle(MAC_HOSTS)
         protocol_code = convert_board_code(board_code)
 
-        def collect() -> dict[Security, str]:
-            names: dict[Security, str] = {}
+        def collect() -> tuple[Security, ...]:
+            members: list[Security] = []
             seen: set[tuple[int, str]] = set()
             total = None
             with MacConnection(next(hosts), MAC_PORT, min(4.0, budget.remaining())) as connection:
@@ -65,8 +65,8 @@ def native_board_reader() -> BoardReader:
                         seen.add(key)
                         market = market_for(row.code)
                         if market is not None and market == _BOARD_MARKETS.get(row.market):
-                            names[Security(market, row.code)] = row.name.strip()
-            return names
+                            members.append(Security(market, row.code, name=row.name))
+            return tuple(members)
 
         return budget.read(collect)
 
@@ -103,8 +103,8 @@ class EltdxSourcesCapability(SourcesCapability):
         """
         return self._strategies
 
-    def _market_names(self, budget: Budget) -> dict[Security, str]:
-        names: dict[Security, str] = {}
+    def _market_members(self, budget: Budget) -> tuple[Security, ...]:
+        members: list[Security] = []
         for exchange in ("sh", "sz"):
             total = budget.read(lambda exchange=exchange: self._client.codes.count(exchange))
             if type(total) is not int or total <= 0:
@@ -126,8 +126,8 @@ class EltdxSourcesCapability(SourcesCapability):
                     seen.add(code)
                     market = market_for(code)
                     if row.category == "a_share" and market is not None and market.lower() == exchange:
-                        names[Security(market, code)] = (row.name or "").strip()
-        return names
+                        members.append(Security(market, code, name=row.name))
+        return tuple(members)
 
     def read(
         self,
@@ -146,25 +146,19 @@ class EltdxSourcesCapability(SourcesCapability):
         board = self._boards.get(strategy_id)
         board_reader = self._board_reader
         if strategy_id == _ALL_A_SHARES.strategy_id:
-            collect = self._market_names
+            collect = self._market_members
         elif board is not None and board_reader is not None:
 
-            def collect(budget: Budget) -> dict[Security, str]:
+            def collect(budget: Budget) -> tuple[Security, ...]:
                 return board_reader(board, budget)
         else:
             return SourceObservation("failed", problem=Problem("invalid", "未知的 Eltdx 选股来源策略。"))
 
         try:
-            names = self._slot.run(deadline, collect, stop=stop)
+            members = self._slot.run(deadline, collect, stop=stop)
         except Rejected as exc:
             return SourceObservation("failed", problem=exc.problem)
         received_at = self._clock.now()
         if received_at.astimezone(BEIJING).date() != trading_date:
             return SourceObservation("failed", problem=Problem("timeout", "读取已超过请求的交易日。"))
-        return SourceObservation(
-            "complete",
-            members=tuple(names),
-            names={security: name for security, name in names.items() if name},
-            received_at=received_at,
-            replace=True,
-        )
+        return SourceObservation("complete", members=members, received_at=received_at, replace=True)

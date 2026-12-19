@@ -98,12 +98,15 @@ def test_quote_many_reads_limits_only_when_requested_and_attaches_directory_fail
     client = sdk()
     plugin, cap = open_capability(Clock(), client)
     try:
-        plain = cap.quote_many((STOCK,), END, fields=("last",))[STOCK]
+        request = Security("SZ", "000001", name="旧名称")
+        plain = cap.quote_many((request,), END, fields=("last",))[STOCK]
         assert isinstance(plain, Quote) and plain.upper_limit is None and plain.book_stamp is None
+        assert plain.security.name is None
         client.codes.list.assert_not_called()
 
-        with_limits = cap.quote_many((STOCK,), END, fields=("upper_limit",))[STOCK]
+        with_limits = cap.quote_many((request,), END, fields=("upper_limit",))[STOCK]
         assert isinstance(with_limits, Quote) and with_limits.upper_limit == Decimal("8.80")
+        assert with_limits.security.name == "普通股"
         client.quotes.get_depth.assert_not_called()
     finally:
         plugin.close()
@@ -125,18 +128,25 @@ def test_facts_many_chunks_finance_at_80_and_only_fetches_requested_dependencies
     clock, client = Clock(), sdk()
     plugin, cap = open_capability(clock, client)
     try:
-        names = cap.facts_many((STOCK,), END, fields=("name",))
+        request = Security("SZ", "000001", name="旧名称")
+        other = Security("SZ", "000002", name="旧名称")
+        names = cap.facts_many((request, other), END, fields=("name",))
         named = names[STOCK]
-        assert isinstance(named, SecurityFacts) and named.name == "普通股"
+        assert isinstance(named, SecurityFacts) and named.security.name == "普通股"
+        missing = names[other]
+        assert isinstance(missing, SecurityFacts) and missing.security.name is None
         client.quotes.legacy.assert_not_called()
         client.corporate.finance_batch.assert_not_called()
 
-        securities = tuple(Security("SZ", f"{i:06d}") for i in range(1, 83))
+        securities = tuple(Security("SZ", f"{index:06d}", name="旧名称") for index in range(1, 83))
         client.corporate.finance_batch.side_effect = lambda codes, **kw: SimpleNamespace(
             records=[_snapshot(code, circulating_shares=100000, total_shares=200000) for code in codes]
         )
         capital = cap.facts_many(securities, END, fields=("circulating_shares",))
-        assert all(isinstance(v, SecurityFacts) and v.circulating_shares == 100000 for v in capital.values())
+        assert all(
+            isinstance(entry, SecurityFacts) and entry.circulating_shares == 100000 and entry.security.name is None
+            for entry in capital.values()
+        )
         assert [len(call.args[0]) for call in client.corporate.finance_batch.call_args_list] == [80, 2]
         assert all(call.kwargs == {"on_missing": "skip"} for call in client.corporate.finance_batch.call_args_list)
         client.quotes.legacy.assert_not_called()

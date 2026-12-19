@@ -332,6 +332,7 @@ class EltdxMarketCapability(MarketCapability):
 
         def collect(budget: Budget) -> LimitEvents | None:
             name, ordinary = self._security_info(security, self.clock.now().astimezone(BEIJING).date(), budget)
+            observed = replace(security, name=name)
             finance = budget.read(lambda: self._client.corporate.finance_batch([code], on_missing="skip"))
             if len(finance.records) != 1:
                 return None
@@ -373,10 +374,10 @@ class EltdxMarketCapability(MarketCapability):
                 if current.high > upper or current.low < lower:
                     continue
                 status = "sealed" if current.close == upper else "unsealed"
-                events.append(LimitEvent(security, day, status))
+                events.append(LimitEvent(observed, day, status))
                 basis.append(
                     LimitBasis(
-                        security, day, sessions[i - 1], reference, ratio, upper, current.close, bool(daily_actions)
+                        observed, day, sessions[i - 1], reference, ratio, upper, current.close, bool(daily_actions)
                     )
                 )
             return LimitEvents(replace(self._stamp(), limit_basis=tuple(basis)), frozenset(), tuple(events))
@@ -474,7 +475,7 @@ class EltdxMarketCapability(MarketCapability):
         upper, lower = _derived(previous, _ratio(security, name, ordinary, evidence.trading_date, historical=False))
         lots = number(getattr(raw, "total_hand", None))
         return Quote(
-            security,
+            replace(security, name=name),
             evidence,
             last,
             opening,
@@ -507,6 +508,7 @@ class EltdxMarketCapability(MarketCapability):
         return self._slot.run(deadline, lambda budget: self._auction(security, day, session, budget), stop=stop)
 
     def _auction(self, security: Security, day: date, session: AuctionSession, budget: Budget) -> AuctionResult:
+        security = Security(security.market, security.code)
         code = symbol(security)
         now = self.clock.now().astimezone(BEIJING)
         at = datetime.combine(day, time(9, 25) if session == "open" else time(15), BEIJING)
@@ -673,7 +675,7 @@ class EltdxMarketCapability(MarketCapability):
             bits = getattr(raw, "trading_status_raw", None)
             evidence = self._stamp(getattr(raw, "source_time", None))
             st = name.upper().startswith(("ST", "*ST", "SST", "S*ST")) if name else None
-            result = SecurityFacts(security, evidence, name, ordinary, st, _is_suspended(bits))
+            result = SecurityFacts(replace(security, name=name), evidence, ordinary, st, _is_suspended(bits))
             if financial:
                 page = budget.read(lambda: self._client.corporate.finance_batch([code]))
                 finance = _one(page.records, security)
@@ -705,7 +707,7 @@ class EltdxMarketCapability(MarketCapability):
         :return: 每只请求证券对应的 SecurityFacts 或 Problem。
         :raises Rejected: 公共读取失败或超时时抛出。
         """
-        securities = tuple(dict.fromkeys(securities))
+        securities = tuple(dict.fromkeys(Security(sec.market, sec.code) for sec in securities))
         for security in securities:
             symbol(security)
         if not securities:
@@ -737,7 +739,6 @@ class EltdxMarketCapability(MarketCapability):
                             None,
                             None,
                             None,
-                            None,
                             circulating_shares=number(raw.circulating_shares, price=True),
                             total_shares=number(raw.total_shares, price=True),
                             finance_stamp=evidence,
@@ -745,7 +746,7 @@ class EltdxMarketCapability(MarketCapability):
                         )
             else:
                 for security in securities:
-                    result[security] = SecurityFacts(security, self._stamp(), None, None, None, None)
+                    result[security] = SecurityFacts(security, self._stamp(), None, None, None)
             if need_name:
                 for security, entry in list(result.items()):
                     if isinstance(entry, SecurityFacts):
@@ -753,7 +754,7 @@ class EltdxMarketCapability(MarketCapability):
                         result[security] = replace(
                             entry,
                             stamp=self._stamp(),
-                            name=name,
+                            security=replace(security, name=name),
                             ordinary_a_share=ordinary,
                         )
             if need_industry:
@@ -834,6 +835,6 @@ class EltdxMarketCapability(MarketCapability):
                 offset += len(page.bars)
             evidence = live_stamp or self._stamp()
             rows.reverse()
-            return History(security, spec, evidence, tuple(rows))
+            return History(Security(security.market, security.code), spec, evidence, tuple(rows))
 
         return self._slot.run(deadline, collect, stop=stop)
