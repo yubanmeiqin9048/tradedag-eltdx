@@ -21,7 +21,7 @@ from app.plugin_api import (
 from app.plugin_api.market import AuctionResult, AuctionSession, DragonBoard, MarketCapability, StopSignal
 
 from .transport import Budget, EltdxErrorTypes, RequestSlot
-from .values import BEIJING, Cache, check_identity, make_stamp, number, symbol
+from .values import BEIJING, Cache, check_identity, is_index, make_stamp, market_symbol, number, symbol
 
 type Prices = tuple[Decimal | None, Decimal | None]
 
@@ -470,7 +470,11 @@ class EltdxMarketCapability(MarketCapability):
         previous = number(getattr(raw, "pre_close_price", None), price=True)
         last = number(getattr(raw, "last_price", None), price=True)
         pct = (last / previous - 1) * 100 if previous and last else None
-        upper, lower = _derived(previous, _ratio(security, name, ordinary, evidence.trading_date, historical=False))
+        upper, lower = (
+            (None, None)
+            if is_index(security)
+            else _derived(previous, _ratio(security, name, ordinary, evidence.trading_date, historical=False))
+        )
         lots = number(getattr(raw, "total_hand", None))
         return Quote(
             replace(security, name=name),
@@ -553,13 +557,24 @@ class EltdxMarketCapability(MarketCapability):
         :return: 实时报价与五档盘口对象。
         :raises Rejected: 超时、证券缺失或上游失败时抛出。
         """
-        code = symbol(security)
+        code = market_symbol(security)
+        index_mode = is_index(security)
 
         def collect(budget: Budget) -> Quote:
             day = self.clock.now().astimezone(BEIJING).date()
-            name, ordinary, issues = self._quote_name(security, day, budget)
+            if index_mode:
+                try:
+                    name, _ = self._security_info(security, day, budget)
+                except self._soft_errors:
+                    budget.remaining()
+                    name = None
+                ordinary, issues = False, []
+            else:
+                name, ordinary, issues = self._quote_name(security, day, budget)
             raw = _one(budget.read(lambda: self._client.quotes.get_snapshots([code])), security)
             result = self._snapshot(security, raw, name, ordinary, issues)
+            if index_mode:
+                return result
             issues = list(result.problems)
             try:
                 page = budget.read(lambda: self._client.quotes.get_depth([code]))
@@ -599,7 +614,7 @@ class EltdxMarketCapability(MarketCapability):
         """
         securities = tuple(dict.fromkeys(securities))
         for security in securities:
-            symbol(security)
+            market_symbol(security)
         if not securities:
             return {}
         limits = bool(set(fields) & _LIMIT_FIELDS)
@@ -609,8 +624,12 @@ class EltdxMarketCapability(MarketCapability):
             result: dict[Security, Quote | Problem] = {}
             for offset in range(0, len(securities), 80):
                 batch = securities[offset : offset + 80]
-                names = {security: self._quote_name(security, day, budget) for security in batch} if limits else {}
-                codes = [symbol(security) for security in batch]
+                names = (
+                    {security: self._quote_name(security, day, budget) for security in batch if not is_index(security)}
+                    if limits
+                    else {}
+                )
+                codes = [market_symbol(security) for security in batch]
                 response = budget.read(lambda codes=codes: self._client.quotes.get_snapshots(codes, on_missing="skip"))
                 received_at = self.clock.now()
                 records = _indexed(response)
@@ -620,7 +639,10 @@ class EltdxMarketCapability(MarketCapability):
                         continue
                     name, ordinary, issues = names.get(security, (None, None, []))
                     quote = self._snapshot(security, records[security], name, ordinary, issues, received_at)
-                    code = symbol(security)
+                    if is_index(security):
+                        result[security] = quote
+                        continue
+                    code = market_symbol(security)
                     if {"auction_price", "auction_amount"}.intersection(fields) and quote.open is not None:
                         final = self._auction(security, day, "open", budget)
                         if final.price == quote.open:
@@ -663,11 +685,14 @@ class EltdxMarketCapability(MarketCapability):
         :return: 辅助事实对象，未知字段保持 None。
         :raises Rejected: 超时、证券缺失或上游失败时抛出。
         """
-        code = symbol(security)
+        code = market_symbol(security)
+        index_mode = is_index(security)
 
         def collect(budget: Budget) -> SecurityFacts:
             day = self.clock.now().astimezone(BEIJING).date()
             name, ordinary = self._security_info(security, day, budget)
+            if index_mode:
+                return SecurityFacts(replace(security, name=name), self._stamp(), False, False, None)
             rows = budget.read(lambda: self._client.quotes.legacy([code]))
             raw = _one(rows, security) if rows else None
             bits = getattr(raw, "trading_status_raw", None)
@@ -707,7 +732,7 @@ class EltdxMarketCapability(MarketCapability):
         """
         securities = tuple(dict.fromkeys(Security(sec.market, sec.code) for sec in securities))
         for security in securities:
-            symbol(security)
+            market_symbol(security)
         if not securities:
             return {}
         financial = bool(set(fields) & _FINANCE_FIELDS)
@@ -718,8 +743,12 @@ class EltdxMarketCapability(MarketCapability):
             day = self.clock.now().astimezone(BEIJING).date()
             result: dict[Security, SecurityFacts | Problem] = {}
             if financial:
-                for offset in range(0, len(securities), 80):
-                    batch = securities[offset : offset + 80]
+                stock_securities = tuple(sec for sec in securities if not is_index(sec))
+                for security in securities:
+                    if is_index(security):
+                        result[security] = SecurityFacts(security, self._stamp(), False, False, None)
+                for offset in range(0, len(stock_securities), 80):
+                    batch = stock_securities[offset : offset + 80]
                     codes = [symbol(security) for security in batch]
                     page = budget.read(
                         lambda codes=codes: self._client.corporate.finance_batch(codes, on_missing="skip")
@@ -757,7 +786,7 @@ class EltdxMarketCapability(MarketCapability):
                         )
             if need_industry:
                 for security, entry in list(result.items()):
-                    if not isinstance(entry, SecurityFacts):
+                    if not isinstance(entry, SecurityFacts) or is_index(security):
                         continue
                     response = budget.read(lambda code=security.code: self._client.f10.stock_industry_rank(code))
                     if not response.ok:
@@ -796,7 +825,7 @@ class EltdxMarketCapability(MarketCapability):
         :return: 按时间升序排列的 History。
         :raises Rejected: 根数不足、超时或上游失败时抛出。
         """
-        code = symbol(security)
+        code = market_symbol(security)
         as_of_bj = as_of.astimezone(BEIJING)
 
         def collect(budget: Budget) -> History:

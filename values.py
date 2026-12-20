@@ -66,6 +66,23 @@ class Cache[K, V]:
                 self._total_weight -= self._weight(removed)
 
 
+def is_index(security: Security) -> bool:
+    """
+    识别沪深主要指数与板块指数代码（沪市 `000xxx`/`880xxx`，深市 `399xxx`）。
+
+    :param security: 目标证券身份。
+    :return: 若为受支持的指数代码则返回 True。
+    """
+    code = security.code
+    if not (isinstance(code, str) and len(code) == 6 and code.isascii() and code.isdigit()):
+        return False
+    if security.market == "SH":
+        return code.startswith(("000", "880"))
+    if security.market == "SZ":
+        return code.startswith("399")
+    return False
+
+
 def symbol(security: Security) -> str:
     """
     核验沪深普通 A 股身份并生成 eltdx 代码格式（如 `sz000001`）。
@@ -75,6 +92,19 @@ def symbol(security: Security) -> str:
     :raises Rejected: 证券市场或代码不在沪深普通 A 股范围内时抛出 `unsupported`。
     """
     if market_for(security.code) != security.market:
+        raise Rejected(Problem("unsupported", "不支持该证券市场或品种。", subject=security))
+    return f"{security.market.lower()}{security.code}"
+
+
+def market_symbol(security: Security) -> str:
+    """
+    核验沪深普通 A 股或受支持指数身份并生成 eltdx 代码格式（如 `sh000300`）。
+
+    :param security: 目标证券或指数身份。
+    :return: eltdx 使用的小写市场前缀代码。
+    :raises Rejected: 不在沪深普通 A 股或指数范围内时抛出 `unsupported`。
+    """
+    if market_for(security.code) != security.market and not is_index(security):
         raise Rejected(Problem("unsupported", "不支持该证券市场或品种。", subject=security))
     return f"{security.market.lower()}{security.code}"
 
