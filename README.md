@@ -13,6 +13,11 @@
    .\.venv\Scripts\python.exe -m app.plugin_api check plugins\eltdx
    ```
 
+   ```bash
+   ./.venv/bin/python -m pip install plugins/eltdx
+   ./.venv/bin/python -m app.plugin_api check plugins/eltdx
+   ```
+
    插件依赖声明在本目录的 `pyproject.toml`（`eltdx>=3.3.8,<4`），该安装只向当前虚拟环境安装依赖与元数据；插件源码仍由工作台从目录加载。声明检查通过后启动工作台；该检查不会调用 `start()`，也不会导入 `eltdx` 或建立网络连接。
 
 ## 配置与启用
@@ -53,8 +58,19 @@
 ..\..\.venv\Scripts\ty.exe check --python ..\..\.venv\Scripts\python.exe
 ```
 
+```bash
+../../.venv/bin/python -m pytest -q
+../../.venv/bin/ruff check .
+../../.venv/bin/ruff format --check .
+../../.venv/bin/ty check --python ../../.venv/bin/python
+```
+
 在工作台根目录运行离线契约检查：
 
 ```powershell
 .\.venv\Scripts\python.exe -m app.plugin_api check plugins\eltdx
+```
+
+```bash
+./.venv/bin/python -m app.plugin_api check plugins/eltdx
 ```
