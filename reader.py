@@ -580,7 +580,8 @@ class EltdxMarketCapability(MarketCapability):
                 page = budget.read(lambda: self._client.quotes.get_depth([code]))
                 depth = _one(page.records, security)
                 book = replace(
-                    self._stamp(), identity_problem="五档仅有未解码的 update_time_raw，无可靠市场时间或序号。"
+                    self._stamp(),
+                    identity_problem="五档行情时刻无交易日期且仅在盘口变动时更新，无可靠市场时间或序号。",
                 )
                 bids, asks = _levels(depth.buy_levels), _levels(depth.sell_levels)
             except self._soft_errors:

@@ -87,7 +87,7 @@ def test_plugin_metadata_and_config_validation() -> None:
     assert plugin_cls.version == "1.3.0"
     assert plugin_cls.framework_version == FRAMEWORK_VERSION
     assert plugin_cls.capabilities == CAPABILITY_VERSIONS
-    assert plugin_cls.dependencies == ("eltdx>=3.3.8,<4",)
+    assert plugin_cls.dependencies == ("eltdx>=3.4.2,<4",)
 
     fields = {field.key: field for field in plugin_cls.config_fields()}
     assert set(fields) == {"endpoint", "board_codes"}
