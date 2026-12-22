@@ -509,6 +509,15 @@ class EltdxMarketCapability(MarketCapability):
         """
         return self._slot.run(deadline, lambda budget: self._auction(security, day, session, budget), stop=stop)
 
+    def _session_date(self, day: date, budget: Budget) -> date | None:
+        transport = getattr(self._client, "transport", None)
+        current = getattr(transport, "server_date", None)
+        if type(current) is date and current == day:
+            return current
+        ack = budget.read(lambda: self._client.session.heartbeat())
+        value = getattr(ack, "server_date", None)
+        return value if type(value) is date else None
+
     def _auction(self, security: Security, day: date, session: AuctionSession, budget: Budget) -> AuctionResult:
         security = Security(security.market, security.code)
         code = symbol(security)
@@ -518,9 +527,11 @@ class EltdxMarketCapability(MarketCapability):
             raise Rejected(Problem("missing_input", "仅可核实当日已结束的竞价。", subject=security))
         page = budget.read(lambda: self._client.trades.today(code))
         check_identity(page, security)
+        now_minutes = now.hour * 60 + now.minute
+        has_future_tick = any(row.time_minutes > now_minutes + 1 for row in page.ticks)
         start = 0
         for _ in range(99):
-            if session != "open" or page.opening_matches or not 0 < page.count == page.request_count:
+            if has_future_tick or session != "open" or page.opening_matches or not 0 < page.count == page.request_count:
                 break
             if page.trading_date not in (None, day) or page.start != start:
                 break
@@ -531,9 +542,14 @@ class EltdxMarketCapability(MarketCapability):
         matches = [row for row in records if row.time_minutes == at.hour * 60 + at.minute]
         if (
             len(matches) != 1
+            or has_future_tick
             or page.trading_date not in (None, day)
             or matches[0].trade_datetime not in (None, at)
-            or (page.trading_date is None and matches[0].trade_datetime is None)
+            or (
+                page.trading_date is None
+                and matches[0].trade_datetime is None
+                and self._session_date(day, budget) != day
+            )
         ):
             problem = Problem("missing_input", "当日明细无法核实唯一的最终竞价成交。", subject=security)
             return AuctionResult(security, self._stamp(), session, None, None, problem)

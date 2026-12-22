@@ -51,6 +51,8 @@ def sdk() -> Mock:
     client.quotes.get_depth.return_value = Row(records=[record(buy_levels=bids, sell_levels=[])])
     client.codes.list.return_value = [record(name="普通股", category="a_share")]
     client.codes.list.side_effect = lambda market, start=0, limit=1600: [] if start else DEFAULT
+    client.transport.server_date = START.date()
+    client.session.heartbeat.return_value = Row(server_date=START.date())
     return client
 
 

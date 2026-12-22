@@ -3,7 +3,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from queue import Queue
 from threading import Lock, Thread
 from typing import Any
@@ -215,6 +215,24 @@ class BudgetSocket:
         调用底层接口轮询推送。未连接时返回 None。
         """
         return self._socket.poll_push(timeout, parse=parse) if self._socket is not None else None
+
+    @property
+    def server_date(self) -> date | None:
+        """
+        返回当前复用连接最近一次心跳或握手确认的服务器交易日期，未建连或未知时返回 None。
+        """
+        if self._socket is None:
+            return None
+        heartbeat = getattr(self._socket, "last_heartbeat", None)
+        hb_date = getattr(heartbeat, "server_date", None)
+        if type(hb_date) is date:
+            return hb_date
+        handshake = getattr(self._socket, "last_handshake", None)
+        for field in ("server_date_1", "server_date_2"):
+            hs_date = getattr(handshake, field, None)
+            if type(hs_date) is date:
+                return hs_date
+        return None
 
 
 def native_client(server: str) -> Any:

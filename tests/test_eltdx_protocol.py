@@ -77,12 +77,13 @@ def test_final_auction_uses_formal_trade_and_ignores_indicative_snapshots(
     client = sdk()
     at = START.replace(hour=minutes // 60, minute=minutes % 60)
     ticks = (_tick(minutes, "auction_snapshot", 999), _tick(minutes, kind))
-    client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, ticks, at.date())
+    client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, ticks)
     plugin, cap = open_capability(Clock(at), client)
     try:
         result = cap.auction(STOCK, at.date(), session, at + timedelta(seconds=5))
         assert (result.security, result.session, result.price, result.shares) == (STOCK, session, 10, 8300)
         assert result.problem is None and result.stamp.trading_date == at.date() and result.stamp.source_time == at
+        client.session.heartbeat.assert_not_called()
     finally:
         plugin.close()
 
@@ -91,38 +92,52 @@ def test_opening_auction_reads_past_a_full_page_of_later_trades() -> None:
     client = sdk()
     day = START.date()
     client.trades.today.side_effect = [
-        TradePage("sz", 0, "000001", 0, 2, (_tick(571, "trade"), _tick(572, "trade")), day),
-        TradePage("sz", 0, "000001", 2, 2, (_tick(565, "opening_match"),), day),
+        TradePage("sz", 0, "000001", 0, 2, (_tick(571, "trade"), _tick(572, "trade"))),
+        TradePage("sz", 0, "000001", 2, 2, (_tick(565, "opening_match"),)),
     ]
-    plugin, cap = open_capability(Clock(), client)
+    now = START + timedelta(minutes=5)
+    plugin, cap = open_capability(Clock(now), client)
     try:
-        result = cap.auction(STOCK, day, "open", END)
+        result = cap.auction(STOCK, day, "open", now + timedelta(minutes=1))
         assert result.price == 10 and result.shares == 8300 and result.problem is None
         client.trades.today.assert_called_with("sz000001", start=2)
     finally:
         plugin.close()
 
 
-def test_auction_distinguishes_zero_from_unverifiable_trade() -> None:
+def test_auction_verifies_session_date_refreshes_stale_connection_and_rejects_future_ticks() -> None:
     client = sdk()
-    plugin, cap = open_capability(Clock(), client)
+    day = START.date()
+    at = START.replace(hour=9, minute=25)
+    tick = _tick(565, "opening_match", 0)
+    plugin, cap = open_capability(Clock(at), client)
     try:
-        tick = _tick(565, "opening_match", 0)
+        client.transport.server_date = day - timedelta(days=1)
+        client.session.heartbeat.return_value = Row(server_date=day - timedelta(days=1))
         client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (tick,))
-        undated = cap.auction(STOCK, START.date(), "open", END)
-        assert undated.price is undated.shares is None and undated.problem is not None
-        client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (tick,), START.date())
-        zero = cap.auction(STOCK, START.date(), "open", END)
-        assert zero.shares == 0 and zero.problem is None
-        client.trades.today.return_value = TradePage(
-            "sz", 0, "000001", 0, 1800, (_tick(565, "auction_snapshot"),), START.date()
-        )
-        missing = cap.auction(STOCK, START.date(), "open", END)
+        stale_server = cap.auction(STOCK, day, "open", at + timedelta(minutes=1))
+        assert stale_server.price is stale_server.shares is None and stale_server.problem is not None
+        client.session.heartbeat.assert_called_once_with()
+
+        client.session.heartbeat.reset_mock()
+        client.session.heartbeat.return_value = Row(server_date=day)
+        refreshed = cap.auction(STOCK, day, "open", at + timedelta(minutes=1))
+        assert refreshed.price == 10 and refreshed.shares == 0 and refreshed.problem is None
+        client.session.heartbeat.assert_called_once_with()
+
+        client.transport.server_date = day
+        client.session.heartbeat.reset_mock()
+        client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (tick, _tick(900, "trade")))
+        leftover = cap.auction(STOCK, day, "open", at + timedelta(minutes=1))
+        assert leftover.price is leftover.shares is None and leftover.problem is not None
+        client.session.heartbeat.assert_not_called()
+
+        client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (_tick(565, "auction_snapshot"),))
+        missing = cap.auction(STOCK, day, "open", at + timedelta(minutes=1))
         assert missing.shares is None and missing.problem is not None
-        client.trades.today.return_value = TradePage(
-            "sz", 0, "000001", 0, 1800, (_tick(565, "opening_match", -1),), START.date()
-        )
-        invalid = cap.auction(STOCK, START.date(), "open", END)
+
+        client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (_tick(565, "opening_match", -1),))
+        invalid = cap.auction(STOCK, day, "open", at + timedelta(minutes=1))
         assert invalid.price == 10 and invalid.shares is None and invalid.problem is not None
     finally:
         plugin.close()
@@ -132,8 +147,10 @@ def test_auction_distinguishes_zero_from_unverifiable_trade() -> None:
 def test_auction_and_flow_require_same_day_records(offset: int) -> None:
     client = sdk()
     day = START.date() - timedelta(days=offset)
+    client.transport.server_date = day
+    client.session.heartbeat.return_value = Row(server_date=day)
     client.quotes.get_snapshots.return_value = [record(open_price=10, open_amount_yuan=83000)]
-    client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (_tick(565, "opening_match"),), day)
+    client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (_tick(565, "opening_match"),))
     client.money_flow.daily.return_value = Row(full_code="sz000001", records=[Row(date=day, main_net=-2400)])
     plugin, cap = open_capability(Clock(), client)
     try:
@@ -575,6 +592,12 @@ def test_budget_socket_reuses_connection_and_reconnects_only_on_transport_error(
     created[0].close.assert_called_once()
     assert socket.execute(4) == "ok"
     assert len(resolved) == 2 and len(created) == 2
+
+    created[1].last_heartbeat = None
+    created[1].last_handshake = Row(server_date_1=START.date(), server_date_2=None)
+    assert socket.server_date == START.date()
+    created[1].last_heartbeat = Row(server_date=START.date() + timedelta(days=1))
+    assert socket.server_date == START.date() + timedelta(days=1)
 
 
 def test_budget_socket_aborts_before_transport_when_dns_exhausts_budget() -> None:
