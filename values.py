@@ -1,69 +1,11 @@
-from collections import OrderedDict
-from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from threading import Lock
 from typing import Any
 from uuid import uuid4
 
 from app.plugin_api import Clock, Problem, Rejected, Security, Stamp, market_for
 
 BEIJING = timezone(timedelta(hours=8))
-
-
-class Cache[K, V]:
-    """
-    线程安全的按需淘汰缓存；用于按交易日缓存市场证券目录。
-    """
-
-    def __init__(
-        self,
-        capacity: int = 128,
-        *,
-        max_weight: int | None = None,
-        weight: Callable[[V], int] | None = None,
-    ) -> None:
-        self._lock = Lock()
-        self._values: OrderedDict[K, V] = OrderedDict()
-        self._capacity = capacity
-        self._max_weight = max_weight
-        self._weight = weight or (lambda value: 1)
-        self._total_weight = 0
-
-    def get(self, key: K) -> V | None:
-        """
-        命中时提升使用次序，不改变已缓存数据内容。
-
-        :param key: 缓存键。
-        :return: 命中值或 None。
-        """
-        with self._lock:
-            if key in self._values:
-                self._values.move_to_end(key)
-                return self._values[key]
-            return None
-
-    def put(self, key: K, value: V) -> None:
-        """
-        写入缓存并按条目数与权重上限淘汰最久未用项。
-
-        :param key: 缓存键。
-        :param value: 待缓存值。
-        """
-        with self._lock:
-            if key in self._values:
-                self._total_weight -= self._weight(self._values.pop(key))
-            size = self._weight(value)
-            if self._max_weight is not None and size > self._max_weight:
-                return
-            self._values[key] = value
-            self._total_weight += size
-            self._values.move_to_end(key)
-            while len(self._values) > self._capacity or (
-                self._max_weight is not None and self._total_weight > self._max_weight
-            ):
-                _, removed = self._values.popitem(last=False)
-                self._total_weight -= self._weight(removed)
 
 
 def is_index(security: Security) -> bool:

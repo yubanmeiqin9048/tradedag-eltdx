@@ -1,3 +1,4 @@
+from collections import OrderedDict
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -21,7 +22,7 @@ from app.plugin_api import (
 from app.plugin_api.market import AuctionResult, AuctionSession, DragonBoard, MarketCapability, StopSignal
 
 from .transport import Budget, EltdxErrorTypes, RequestSlot
-from .values import BEIJING, Cache, check_identity, is_index, make_stamp, market_symbol, number, symbol
+from .values import BEIJING, check_identity, is_index, make_stamp, market_symbol, number, symbol
 
 type Prices = tuple[Decimal | None, Decimal | None]
 
@@ -204,7 +205,7 @@ class EltdxMarketCapability(MarketCapability):
             ArithmeticError,
         )
         self._slot = slot
-        self._directory = Cache[tuple[str, date], dict[str, list[Any]]](capacity=4)
+        self._directory: OrderedDict[tuple[str, date], dict[str, list[Any]]] = OrderedDict()
 
     def _stamp(self, source_time: datetime | None = None) -> Stamp:
         return make_stamp(self.clock, source_time, source=self._source)
@@ -415,6 +416,7 @@ class EltdxMarketCapability(MarketCapability):
         key = (market, day)
         cached = self._directory.get(key)
         if cached is not None:
+            self._directory.move_to_end(key)
             return cached
         rows: dict[str, list[Any]] = {}
         offset = 0
@@ -424,7 +426,10 @@ class EltdxMarketCapability(MarketCapability):
             for row in page:
                 rows.setdefault(row.code, []).append(row)
             offset += len(page)
-        self._directory.put(key, rows)
+        self._directory[key] = rows
+        self._directory.move_to_end(key)
+        while len(self._directory) > 4:
+            self._directory.popitem(last=False)
         return rows
 
     def _security_info(self, security: Security, day: date, budget: Budget) -> tuple[str | None, bool | None]:
