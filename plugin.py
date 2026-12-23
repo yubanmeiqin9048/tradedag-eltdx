@@ -1,5 +1,5 @@
 import re
-from typing import Any, ClassVar
+from typing import Any
 
 from app.plugin_api import (
     ConfigField,
@@ -14,6 +14,7 @@ from .transport import RequestSlot, load_eltdx_errors, native_client
 
 _ENDPOINT_PATTERN = re.compile(r"[a-zA-Z0-9.-]+:([0-9]{1,5})")
 _BOARD_CODE_PATTERN = re.compile(r"[0-9]{6}")
+PLUGIN_ID = "eltdx"
 
 
 def _valid_endpoint(value: str) -> bool:
@@ -28,13 +29,6 @@ def _valid_endpoint(value: str) -> bool:
 
 
 class EltdxPlugin(Plugin):
-    plugin_id: ClassVar[str] = "eltdx"
-    name: ClassVar[str] = "Eltdx 行情与选股"
-    version: ClassVar[str] = "1.3.0"
-    framework_version: ClassVar[int] = 1
-    capabilities: ClassVar[dict[str, int]] = {"market": 3, "sources": 1}
-    dependencies: ClassVar[tuple[str, ...]] = ("eltdx>=3.4.2,<4",)
-
     def __init__(
         self,
         config: dict[str, ConfigValue],
@@ -109,9 +103,7 @@ class EltdxPlugin(Plugin):
         errors = load_eltdx_errors(required=self._injected_client is None)
         clock = self.context.clock
         self._slot = RequestSlot(clock, errors=errors)
-        self._market = EltdxMarketCapability(
-            clock, client=client, source=self.plugin_id, errors=errors, slot=self._slot
-        )
+        self._market = EltdxMarketCapability(clock, client=client, source=PLUGIN_ID, errors=errors, slot=self._slot)
         board_codes = str(self.config.get("board_codes", ""))
         boards = tuple(board_codes.split(",")) if board_codes else ()
         self._sources = EltdxSourcesCapability(
