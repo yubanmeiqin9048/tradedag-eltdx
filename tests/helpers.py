@@ -57,7 +57,7 @@ def sdk() -> Mock:
 
 
 def open_capability(clock: Clock, client: Any) -> tuple[Any, MarketCapability]:
-    plugin_cls: Any = load_plugin(PLUGIN_DIR)
+    plugin_cls: Any = load_plugin(PLUGIN_DIR).plugin_class
     plugin = plugin_cls({"endpoint": ""}, PluginContext(clock=clock), client=client)
     plugin.start()
     cap = plugin.capability(MARKET_CAPABILITY_ID)
@@ -69,6 +69,6 @@ def load_transport_module() -> ModuleType:
     """
     通过插件加载器导入 `transport` 子模块，避免将 `plugins/` 加入 `sys.path` 遮蔽第三方 `eltdx`。
     """
-    plugin_cls = load_plugin(PLUGIN_DIR)
+    plugin_cls = load_plugin(PLUGIN_DIR).plugin_class
     package = plugin_cls.__module__.rsplit(".", 1)[0]
     return importlib.import_module(f"{package}.transport")

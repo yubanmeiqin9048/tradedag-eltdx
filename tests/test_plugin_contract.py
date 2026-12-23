@@ -2,13 +2,20 @@ import ast
 import json
 import subprocess
 import sys
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
+from struct import pack
+from threading import Event
+from types import SimpleNamespace as Row
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from app.plugin_api import (
     FRAMEWORK_VERSION,
+    InputSpec,
     PluginContext,
     SystemClock,
     check_plugin,
@@ -20,7 +27,8 @@ from app.plugin_api.market import (
     MARKET_CAPABILITY_ID,
     MarketCapability,
 )
-from app.plugin_api.sources import SOURCES_API_VERSION, SOURCES_CAPABILITY_ID, SourcesCapability
+from app.plugin_api.sources import SOURCES_API_VERSION, SOURCES_CAPABILITY_ID, SourcesCapability, SourceStrategy
+from helpers import END, START, STOCK, Clock, bar, record, sdk
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 CAPABILITY_VERSIONS = {MARKET_CAPABILITY_ID: MARKET_API_VERSION, SOURCES_CAPABILITY_ID: SOURCES_API_VERSION}
@@ -80,14 +88,20 @@ def test_check_plugin_passes_offline_without_calling_start(tmp_path: Path) -> No
 
 
 def test_plugin_metadata_and_config_validation() -> None:
-    plugin_cls = load_plugin(PLUGIN_DIR)
+    descriptor = load_plugin(PLUGIN_DIR)
+    manifest = descriptor.manifest
+    plugin_cls = descriptor.plugin_class
 
-    assert plugin_cls.plugin_id == "eltdx"
-    assert plugin_cls.name == "Eltdx 行情与选股"
-    assert plugin_cls.version == "1.3.0"
-    assert plugin_cls.framework_version == FRAMEWORK_VERSION
-    assert plugin_cls.capabilities == CAPABILITY_VERSIONS
-    assert plugin_cls.dependencies == ("eltdx>=3.4.2,<4",)
+    assert manifest.plugin_id == "eltdx"
+    assert manifest.name == "Eltdx 行情与选股"
+    assert manifest.version == "1.3.0"
+    assert manifest.framework_version == FRAMEWORK_VERSION == 2
+    assert manifest.requires_python == ">=3.14"
+    assert dict(manifest.capabilities) == CAPABILITY_VERSIONS
+    assert manifest.dependencies == ("eltdx>=3.4.2,<4",)
+
+    for legacy_attr in ("plugin_id", "name", "version", "framework_version", "capabilities", "dependencies"):
+        assert not hasattr(plugin_cls, legacy_attr)
 
     fields = {field.key: field for field in plugin_cls.config_fields()}
     assert set(fields) == {"endpoint", "board_codes"}
@@ -124,7 +138,7 @@ def test_plugin_metadata_and_config_validation() -> None:
 
 
 def test_two_step_lifecycle_exposes_market_and_sources() -> None:
-    plugin_cls: Any = load_plugin(PLUGIN_DIR)
+    plugin_cls: Any = load_plugin(PLUGIN_DIR).plugin_class
     client = Mock()
     plugin = plugin_cls(
         {"endpoint": ""},
@@ -163,7 +177,7 @@ def test_start_without_injected_client_lazily_imports_eltdx() -> None:
         f"sys.path.insert(0, {str(HOST_ROOT)!r})\n"
         "from app.plugin_api import PluginContext, SystemClock, load_plugin\n"
         "from app.plugin_api.market import MARKET_CAPABILITY_ID, MarketCapability\n"
-        f"Plugin = load_plugin(Path({str(PLUGIN_DIR)!r}))\n"
+        f"Plugin = load_plugin(Path({str(PLUGIN_DIR)!r})).plugin_class\n"
         "plugin = Plugin({'endpoint': ''}, PluginContext(clock=SystemClock()))\n"
         "before_start = any(m == 'eltdx' or m.startswith('eltdx.') for m in sys.modules)\n"
         "plugin.start()\n"
@@ -225,3 +239,145 @@ def test_source_modules_only_import_host_types_from_plugin_api_and_defer_eltdx()
                 top_level_eltdx.append(f"{path.name} -> {stmt.module}")
     assert host_violations == []
     assert top_level_eltdx == []
+
+
+def _make_reload_client(stock_name: str, price: float) -> Mock:
+    client = sdk()
+    rows = {
+        "sh": [Row(exchange="sh", code="600001", category="a_share", name=f"{stock_name}-沪")],
+        "sz": [Row(exchange="sz", code="000001", category="a_share", name=stock_name)],
+    }
+    client.codes.count.side_effect = lambda exchange: len(rows[exchange])
+    client.codes.list.side_effect = lambda exchange, start=0, limit=1600: [] if start else rows[exchange]
+    client.quotes.get_snapshots.return_value = [record(last_price=price, pre_close_price=10.0, open_price=10.0)]
+    client.quotes.get_depth.return_value = Row(records=[record(buy_levels=[], sell_levels=[])])
+    client.bars.get.return_value = record(bars=[bar(START - timedelta(days=1), close=price)])
+    return client
+
+
+def _board_packet(rows: list[tuple[int, str, str]]) -> bytes:
+    return (
+        bytes(20)
+        + pack("<IH", len(rows), len(rows))
+        + b"".join(pack("<H22s44s", market, code.encode("ascii"), name.encode("gbk")) for market, code, name in rows)
+    )
+
+
+def test_combined_market_and_sources_reload_isolates_instances_and_drains_old_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eltdx import mac
+    from eltdx.mac.commands import BoardMembersQuotesCmd
+
+    def board_request(code: str) -> bytes:
+        return BoardMembersQuotesCmd(
+            mac.convert_board_code(code), mac.SortType.CODE, 0, 80, mac.SortOrder.ASC
+        ).build_request()
+
+    board_packets = {
+        board_request("880472"): _board_packet([(0, "000001", "旧板块股")]),
+        board_request("880515"): _board_packet([(1, "600001", "新板块股")]),
+    }
+
+    def fake_mac_connection(*_args: Any, **_kwargs: Any) -> MagicMock:
+        manager = MagicMock()
+        connection = manager.__enter__.return_value = Mock()
+        connection.execute.side_effect = lambda command: command.parse_response(board_packets[command.build_request()])
+        return manager
+
+    monkeypatch.setattr(mac, "MacConnection", fake_mac_connection)
+
+    plugin_cls: Any = load_plugin(PLUGIN_DIR).plugin_class
+    clock = Clock()
+    old_client = _make_reload_client("旧名称", 8.4)
+    old_config = normalize_config(plugin_cls, {"endpoint": "127.0.0.1:7709", "board_codes": "880472"})
+    old_plugin = plugin_cls(old_config, PluginContext(clock=clock), client=old_client)
+    old_plugin.start()
+    try:
+        old_market = old_plugin.capability(MARKET_CAPABILITY_ID)
+        old_sources = old_plugin.capability(SOURCES_CAPABILITY_ID)
+        assert isinstance(old_market, MarketCapability)
+        assert isinstance(old_sources, SourcesCapability)
+
+        old_quote = old_market.quote(STOCK, END)
+        old_history = old_market.history(STOCK, InputSpec("day", "none", False, 1), START, END)
+        old_all = old_sources.read("all_a_shares", START.date(), END)
+        old_board = old_sources.read("board:880472", START.date(), END)
+        assert (old_quote.security.name, old_quote.last, old_quote.stamp.source) == ("旧名称", Decimal("8.4"), "eltdx")
+        assert len(old_history.bars) == 1 and old_history.bars[0].close == Decimal("8.4")
+        assert old_all.status == "complete" and [m.name for m in old_all.members] == ["旧名称-沪", "旧名称"]
+        assert old_board.status == "complete" and [m.name for m in old_board.members] == ["旧板块股"]
+
+        entered = Event()
+        release = Event()
+
+        def slow_snapshot(_codes: list[str], **_kwargs: object) -> list[Row]:
+            entered.set()
+            assert release.wait(2)
+            return [record(last_price=9.1, pre_close_price=10.0, open_price=10.0)]
+
+        old_client.quotes.get_snapshots.side_effect = slow_snapshot
+
+        new_plugin: Any = None
+        new_client: Mock | None = None
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            reader = executor.submit(old_market.quote, STOCK, END)
+            closer: Future[None] | None = None
+            try:
+                assert entered.wait(2)
+                closer = executor.submit(old_plugin.close)
+                with pytest.raises(TimeoutError):
+                    closer.result(timeout=0.05)
+                old_client.close.assert_not_called()
+
+                old_snap_calls = old_client.quotes.get_snapshots.call_count
+                old_bar_calls = old_client.bars.get.call_count
+                old_code_calls = old_client.codes.list.call_count
+
+                new_client = _make_reload_client("新名称", 12.5)
+                new_config = normalize_config(plugin_cls, {"endpoint": "127.0.0.2:7710", "board_codes": "880515"})
+                new_plugin = plugin_cls(new_config, PluginContext(clock=clock), client=new_client)
+                new_plugin.start()
+                assert new_plugin.config == {"endpoint": "127.0.0.2:7710", "board_codes": "880515"}
+
+                new_market = new_plugin.capability(MARKET_CAPABILITY_ID)
+                new_sources = new_plugin.capability(SOURCES_CAPABILITY_ID)
+                assert isinstance(new_market, MarketCapability)
+                assert isinstance(new_sources, SourcesCapability)
+                assert new_sources.strategies() == (
+                    SourceStrategy("all_a_shares", "全市场（沪深普通 A 股）"),
+                    SourceStrategy("board:880515", "通达信板块 880515"),
+                )
+                assert new_sources.read("board:880472", START.date(), END).status == "failed"
+
+                new_quote = new_market.quote(STOCK, END)
+                new_history = new_market.history(STOCK, InputSpec("day", "none", False, 1), START, END)
+                new_all = new_sources.read("all_a_shares", START.date(), END)
+                new_board = new_sources.read("board:880515", START.date(), END)
+                assert (new_quote.security.name, new_quote.last, new_quote.stamp.source) == (
+                    "新名称",
+                    Decimal("12.5"),
+                    "eltdx",
+                )
+                assert len(new_history.bars) == 1 and new_history.bars[0].close == Decimal("12.5")
+                assert new_all.status == "complete" and [m.name for m in new_all.members] == ["新名称-沪", "新名称"]
+                assert new_board.status == "complete" and [m.name for m in new_board.members] == ["新板块股"]
+
+                assert old_client.quotes.get_snapshots.call_count == old_snap_calls
+                assert old_client.bars.get.call_count == old_bar_calls
+                assert old_client.codes.list.call_count == old_code_calls
+            finally:
+                release.set()
+                if new_plugin is not None:
+                    new_plugin.close()
+            assert reader.result(timeout=2).last == Decimal("9.1")
+            assert closer is not None
+            closer.result(timeout=2)
+
+        old_client.close.assert_called_once_with()
+        assert old_plugin.capability(MARKET_CAPABILITY_ID) is None
+        assert old_plugin.capability(SOURCES_CAPABILITY_ID) is None
+        assert new_client is not None
+        new_client.close.assert_called_once_with()
+    finally:
+        old_plugin.close()
