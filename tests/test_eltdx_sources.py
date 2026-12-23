@@ -12,7 +12,7 @@ from helpers import END, PLUGIN_DIR, START, Clock
 
 
 def _start(client: Mock, board_codes: str = "") -> tuple[Any, SourcesCapability]:
-    plugin_type: Any = load_plugin(PLUGIN_DIR)
+    plugin_type: Any = load_plugin(PLUGIN_DIR).plugin_class
     config = normalize_config(plugin_type, {"board_codes": board_codes})
     plugin: Any = plugin_type(config, PluginContext(clock=Clock()), client=client)
     plugin.start()
