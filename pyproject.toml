@@ -23,6 +23,7 @@ line-length = 120
 
 [tool.ruff.lint]
 extend-select = ["B", "W", "PERF", "UP", "I", "SIM"]
+logger-objects = ["app.plugin_api.logger"]
 
 [tool.ty.environment]
 python = "../../.venv"
