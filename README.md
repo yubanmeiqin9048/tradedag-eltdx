@@ -1,8 +1,8 @@
-# tradedag-eltdx（1.3.0 行情与选股来源插件）
+# tradedag-eltdx（2.0.0 行情与选股来源插件）
 
-`eltdx` 是 [TradeDAG](https://github.com/yubanmeiqin9048/TradeDAG) 的独立行情与选股来源插件。它提供沪深普通 A 股实时报价、五档盘口、开收盘最终竞价、辅助事实（名称、分类、停牌状态、股本、上市日期、所属行业）、历史 K 线及候选股票名单，并支持沪深指数参考证券（沪市 `000xxx`/`880xxx`、深市 `399xxx`）的实时报价、基础事实与历史 K 线读取。需要 Python 3.14+ 以及支持通用插件框架 v2、`app.plugin_api.market` v3 和 `app.plugin_api.sources` v1 的 TradeDAG 工作台。
+`eltdx` 是 [TradeDAG](https://github.com/yubanmeiqin9048/TradeDAG) 的独立行情与选股来源插件。它提供沪深普通 A 股实时报价、五档盘口、开收盘最终竞价、辅助事实（名称、分类、停牌状态、股本、上市日期、所属行业）、历史 K 线、全市场广度（当日实时截面与已收盘日线历史）及候选股票名单，并支持沪深指数参考证券（沪市 `000xxx`/`880xxx`、深市 `399xxx`）的实时报价、基础事实与历史 K 线读取。需要 Python 3.14+ 以及支持通用插件框架 v2、`app.plugin_api.market` v4 和 `app.plugin_api.sources` v1 的 TradeDAG 工作台。
 
-插件身份、版本号、框架主版本、Python 版本要求、依赖、入口点与能力统一由根目录 `pyproject.toml`（`[project]`、`[project.entry-points."tradedag.plugins"]` 与 `[tool.tradedag]`）静态声明（`plugin_id = "eltdx"`、`market = 3`、`sources = 1`）。
+插件身份、版本号、框架主版本、Python 版本要求、依赖、入口点与能力统一由根目录 `pyproject.toml`（`[project]`、`[project.entry-points."tradedag.plugins"]` 与 `[tool.tradedag]`）静态声明（`plugin_id = "eltdx"`、`market = 4`、`sources = 1`）。
 
 ## 安装与更新
 
@@ -31,6 +31,8 @@
 ## 协议与口径说明
 
 - 龙虎榜使用 `CWServ.tdxsj_lhbd_lhbzl` 的指定日模式，核对返回日期，过滤北交所和可转债，按证券去重。两市均有有效记录才按完整名单处理，这是近期数据的工程判断，不是上游完整性保证；空榜和单市场榜单不判定为未上榜。
+- 全市场广度实时截面（`market_breadth`）通过 `helpers.market_stat()`（`sh880005`/`sh880001`/`sh880006`）读取上涨、下跌、平盘、涨停、跌停家数与全市场成交额（单位元），再结合当日 `f10.limit_up_down_list` 明细计算炸板家数与最高连板数（优先取服务端 `highest_board_level`，缺省时回退涨停行 `board_level` 最大值）。明细尚未就绪、日期不符或含未识别状态时保留已核实统计字段，对缺失或失败字段记录字段级 `Problem`，绝不补零；上涨占比 `up / (up + down + flat)` 与封板率 `limit_up / (limit_up + broken)` 使用 `0..1` 比例口径，分母为零或依赖缺失/失败时返回 `None` 并附原因。主统计读取失败、回包无效、超时或协作停止时整体拒绝。
+- 全市场广度历史日线（`market_breadth_history`）调用 `f10.limit_up_down_list(..., include_summary=True)`，按 `market_overview`（`N002`–`N007`，成交额单位元）与逐股明细汇总已收盘交易日，过滤晚于 `as_of` 或北京 15:00 前的未收盘日期并按交易日升序对齐。单日部分字段缺失时保留字段级 `Problem`；完全缺席日期不补零，闭市请求窗口无任何有效记录、返回重复交易日、回包无效或传输失败时按 `read_failed` 拒绝。全部广度读取均复用单客户端请求槽、绝对截止时点与协作停止信号。
 
 - 逐日涨停事件优先采信明确命中的封板与炸板记录。通过 `closing_limits` 和 `LimitBasis` 扩展，名单缺席可按证券补算已收盘状态，要求连续两个交易日的有效不复权日线、上市日期和权益变动记录。按除权除息修正参考价，再与当日报价共用涨跌停价计算规则。推算依据随 `stamp.limit_basis` 返回，开板次数和封单金额仍取原始记录。
 - 上市前五个交易日、日线断档、上市日期缺失、价格越界或规则无法确定时，补算保持未知。主板在 2026-07-06 前缺少历史风险警示身份，创业板在 2020-08-24 前缺少适用规则，这些日期仅采信原始事件。[上交所交易规则](https://www.sse.com.cn/lawandrules/sselawsrules2025/stocks/exchange/c/c_20260424_10816482.shtml)

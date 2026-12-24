@@ -1,7 +1,7 @@
 from collections import OrderedDict
 from dataclasses import replace
 from datetime import date, datetime, time, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from app.plugin_api import (
@@ -12,6 +12,8 @@ from app.plugin_api import (
     InputSpec,
     LimitEvent,
     LimitEvents,
+    MarketBreadth,
+    MarketBreadthHistory,
     Problem,
     Quote,
     Rejected,
@@ -171,6 +173,159 @@ def _date_value(value: Any) -> date | None:
         except ValueError:
             return None
     return None
+
+
+def _breadth_date(value: Any) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if value is None or type(value) is bool:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _breadth_int(value: Any) -> int | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if type(value) is bool:
+        raise ValueError("家数字段无效。")
+    try:
+        parsed = Decimal(str(value).strip())
+    except InvalidOperation:
+        raise ValueError("家数字段无效。") from None
+    if not parsed.is_finite() or parsed < 0 or parsed != parsed.to_integral_value():
+        raise ValueError("家数字段无效。")
+    return int(parsed)
+
+
+def _breadth_amount(value: Any) -> Decimal | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if type(value) is bool:
+        raise ValueError("成交额字段无效。")
+    try:
+        parsed = Decimal(str(value).strip())
+    except InvalidOperation:
+        raise ValueError("成交额字段无效。") from None
+    if not parsed.is_finite() or parsed < 0:
+        raise ValueError("成交额字段无效。")
+    return parsed
+
+
+def _breadth_ratio(
+    numerator: int | None,
+    denominator: int | None,
+    field: str,
+    label: str,
+) -> tuple[Decimal | None, Problem | None]:
+    if numerator is None or denominator is None:
+        return None, Problem("missing_input", f"{label}依赖字段缺失，无法计算。", field=field)
+    if denominator <= 0:
+        return None, Problem("missing_input", f"{label}分母为零，无法计算。", field=field)
+    return Decimal(numerator) / Decimal(denominator), None
+
+
+def _ladder_stats_by_day(
+    rows: tuple[Any, ...] | list[Any],
+    target_days: set[date],
+) -> dict[date, tuple[int | None, int | None, tuple[Problem, ...]]]:
+    grouped: dict[date, list[Any]] = {}
+    for row in rows:
+        raw_day = getattr(row, "trading_date_value", None)
+        row_day = _breadth_date(raw_day) or _breadth_date(getattr(row, "trading_date", None))
+        if row_day is None or row_day not in target_days:
+            continue
+        grouped.setdefault(row_day, []).append(row)
+    result: dict[date, tuple[int | None, int | None, tuple[Problem, ...]]] = {}
+    for row_day, day_rows in grouped.items():
+        issues: list[Problem] = []
+        broken_count: int | None = 0
+        highest_levels: list[int] = []
+        board_levels: list[int] = []
+        for row in day_rows:
+            status = getattr(row, "status", None)
+            if status == "broken":
+                if broken_count is not None:
+                    broken_count += 1
+            elif status not in {"limit_up", "limit_down"}:
+                broken_count = None
+            highest = _breadth_int(getattr(row, "highest_board_level", None))
+            if highest is not None:
+                highest_levels.append(highest)
+            if status == "limit_up":
+                board = _breadth_int(getattr(row, "board_level", None))
+                if board is not None:
+                    board_levels.append(board)
+        if broken_count is None:
+            issues.append(
+                Problem("missing_input", "涨跌停明细存在未识别状态，无法核实炸板家数。", field="broken_limit_count")
+            )
+        if highest_levels:
+            highest_board: int | None = max(highest_levels)
+        elif board_levels:
+            highest_board = max(board_levels)
+        else:
+            highest_board = None
+            issues.append(Problem("missing_input", "涨跌停明细缺少最高连板数。", field="highest_board"))
+        result[row_day] = (broken_count, highest_board, tuple(issues))
+    return result
+
+
+def _build_market_breadth(
+    trading_date: date,
+    stamp: Stamp,
+    *,
+    up_count: int | None,
+    down_count: int | None,
+    flat_count: int | None,
+    limit_up_count: int | None,
+    limit_down_count: int | None,
+    broken_limit_count: int | None,
+    highest_board: int | None,
+    total_amount: Decimal | None,
+    issues: list[Problem],
+) -> MarketBreadth:
+    failed_fields = {issue.field for issue in issues if issue.code == "read_failed"}
+    up_denom = (
+        up_count + down_count + flat_count
+        if up_count is not None and down_count is not None and flat_count is not None
+        else None
+    )
+    up_ratio, up_issue = _breadth_ratio(up_count, up_denom, "up_ratio", "上涨占比")
+    if up_issue is not None:
+        if failed_fields & {"up_count", "down_count", "flat_count"}:
+            up_issue = Problem("read_failed", "上涨占比依赖字段读取失败。", field="up_ratio")
+        issues.append(up_issue)
+    seal_denom = (
+        limit_up_count + broken_limit_count if limit_up_count is not None and broken_limit_count is not None else None
+    )
+    seal_rate, seal_issue = _breadth_ratio(limit_up_count, seal_denom, "seal_rate", "封板率")
+    if seal_issue is not None:
+        if failed_fields & {"limit_up_count", "broken_limit_count"}:
+            seal_issue = Problem("read_failed", "封板率依赖字段读取失败。", field="seal_rate")
+        issues.append(seal_issue)
+    return MarketBreadth(
+        trading_date=trading_date,
+        stamp=stamp,
+        up_count=up_count,
+        down_count=down_count,
+        flat_count=flat_count,
+        up_ratio=up_ratio,
+        limit_up_count=limit_up_count,
+        limit_down_count=limit_down_count,
+        broken_limit_count=broken_limit_count,
+        seal_rate=seal_rate,
+        highest_board=highest_board,
+        total_amount=total_amount,
+        problems=tuple(issues),
+    )
 
 
 def _is_suspended(bits: int | None) -> bool | None:
@@ -380,6 +535,196 @@ class EltdxMarketCapability(MarketCapability):
                     )
                 )
             return LimitEvents(replace(self._stamp(), limit_basis=tuple(basis)), frozenset(), tuple(events))
+
+        return self._slot.run(deadline, collect, stop=stop)
+
+    def market_breadth(self, deadline: datetime, *, stop: StopSignal | None = None) -> MarketBreadth:
+        """
+        读取当日全市场广度实时截面；比例字段采用 0..1 口径，total_amount 单位为元，
+        涨跌停明细缺失或失败时保留已核实统计字段并记录字段级 Problem，不补零。
+
+        :param deadline: 本次读取的绝对截止时点。
+        :param stop: 可选协作停止信号。
+        :return: 带独立 Stamp 与字段级 problems 的 MarketBreadth。
+        :raises Rejected: 主统计读取失败、回包无效、超时或协作停止时抛出。
+        """
+
+        def collect(budget: Budget) -> MarketBreadth:
+            stat = budget.read(lambda: self._client.helpers.market_stat())
+            if stat is None:
+                raise Rejected(Problem("read_failed", "全市场统计回包无效。"))
+            evidence = self._stamp()
+            day = evidence.trading_date
+            up_count = _breadth_int(stat.up_count)
+            down_count = _breadth_int(stat.down_count)
+            flat_count = _breadth_int(stat.neutral_count)
+            limit_up_count = _breadth_int(stat.limit_up_count)
+            limit_down_count = _breadth_int(stat.limit_down_count)
+            total_amount = _breadth_amount(stat.total_amount)
+            issues: list[Problem] = []
+            for field_name, value in (
+                ("up_count", up_count),
+                ("down_count", down_count),
+                ("flat_count", flat_count),
+                ("limit_up_count", limit_up_count),
+                ("limit_down_count", limit_down_count),
+                ("total_amount", total_amount),
+            ):
+                if value is None:
+                    issues.append(Problem("missing_input", "全市场统计缺少该字段。", field=field_name))
+            day_key = day.strftime("%Y%m%d")
+            broken_limit_count: int | None = None
+            highest_board: int | None = None
+            try:
+                ladder = budget.read(lambda: self._client.f10.limit_up_down_list(day_key, day_key))
+                if not ladder.ok:
+                    raise Rejected(Problem("read_failed", "涨跌停明细读取失败。"))
+                rows = ladder.rows
+                if not isinstance(rows, (tuple, list)):
+                    raise TypeError("涨跌停明细格式无效。")
+                stats = _ladder_stats_by_day(rows, {day}).get(day)
+                if stats is None:
+                    issues.append(Problem("missing_input", "当日涨跌停明细尚未就绪。", field="broken_limit_count"))
+                    issues.append(Problem("missing_input", "当日涨跌停明细尚未就绪。", field="highest_board"))
+                else:
+                    broken_limit_count, highest_board, row_issues = stats
+                    issues.extend(row_issues)
+            except self._soft_errors as exc:
+                if isinstance(exc, Rejected) and exc.problem.code == "timeout":
+                    raise
+                budget.remaining()
+                issues.extend(
+                    Problem("read_failed", "涨跌停明细不可用。", field=field_name)
+                    for field_name in ("broken_limit_count", "highest_board")
+                )
+            return _build_market_breadth(
+                day,
+                evidence,
+                up_count=up_count,
+                down_count=down_count,
+                flat_count=flat_count,
+                limit_up_count=limit_up_count,
+                limit_down_count=limit_down_count,
+                broken_limit_count=broken_limit_count,
+                highest_board=highest_board,
+                total_amount=total_amount,
+                issues=issues,
+            )
+
+        return self._slot.run(deadline, collect, stop=stop)
+
+    def market_breadth_history(
+        self,
+        days: tuple[date, ...],
+        as_of: datetime,
+        deadline: datetime,
+        *,
+        stop: StopSignal | None = None,
+    ) -> MarketBreadthHistory:
+        """
+        按交易日升序读取已收盘窗口的全市场广度日线序列；过滤晚于 as_of 或未收盘（15:00 北京时间前）的日期，
+        缺席日期不补零，单日部分字段缺失保留字段级 Problem，窗口无有效记录或上游失败时抛出 Rejected。
+
+        :param days: 目标交易日集合。
+        :param as_of: 历史窗口截止时刻。
+        :param deadline: 本次读取的绝对截止时点。
+        :param stop: 可选协作停止信号。
+        :return: 按交易日升序排列的 MarketBreadthHistory。
+        :raises Rejected: 上游读取失败、回包无效、重复交易日、窗口无有效记录、超时或协作停止时抛出。
+        """
+        cutoff = min(as_of, self.clock.now()).astimezone(BEIJING)
+        selected = tuple(sorted(day for day in set(days) if datetime.combine(day, time(15), BEIJING) <= cutoff))
+        if not selected:
+            return MarketBreadthHistory(self._stamp(), ())
+        selected_set = set(selected)
+        start_key = selected[0].strftime("%Y%m%d")
+        end_key = selected[-1].strftime("%Y%m%d")
+
+        def collect(budget: Budget) -> MarketBreadthHistory:
+            response = budget.read(
+                lambda: self._client.f10.limit_up_down_list(start_key, end_key, include_summary=True)
+            )
+            if not response.ok:
+                raise Rejected(Problem("read_failed", "市场广度历史读取失败。"))
+            overview = response.market_overview
+            rows = response.rows
+            if not isinstance(overview, (tuple, list)) or not isinstance(rows, (tuple, list)):
+                raise Rejected(Problem("read_failed", "市场广度历史回包无效。"))
+            evidence = self._stamp()
+            overview_by_day: dict[date, dict[str, Any]] = {}
+            for item in overview:
+                if not isinstance(item, dict):
+                    raise Rejected(Problem("read_failed", "市场广度历史概况格式无效。"))
+                item_day = _breadth_date(item.get("trade_date"))
+                if item_day is None or item_day not in selected_set:
+                    continue
+                if item_day in overview_by_day:
+                    raise Rejected(Problem("read_failed", "市场广度历史返回重复交易日。"))
+                overview_by_day[item_day] = item
+            ladder_by_day = _ladder_stats_by_day(rows, selected_set)
+            present_days = sorted(overview_by_day.keys() | ladder_by_day.keys())
+            if not present_days:
+                raise Rejected(Problem("read_failed", "市场广度历史窗口缺少有效记录。"))
+            records: list[MarketBreadth] = []
+            for day in present_days:
+                issues: list[Problem] = []
+                item = overview_by_day.get(day)
+                if item is None:
+                    up_count = down_count = flat_count = limit_up_count = limit_down_count = None
+                    total_amount = None
+                    issues.extend(
+                        Problem("missing_input", "当日市场概况缺失。", field=field_name)
+                        for field_name in (
+                            "up_count",
+                            "down_count",
+                            "flat_count",
+                            "limit_up_count",
+                            "limit_down_count",
+                            "total_amount",
+                        )
+                    )
+                else:
+                    up_count = _breadth_int(item.get("advancing_count"))
+                    down_count = _breadth_int(item.get("declining_count"))
+                    flat_count = _breadth_int(item.get("flat_count"))
+                    limit_up_count = _breadth_int(item.get("limit_up_count"))
+                    limit_down_count = _breadth_int(item.get("limit_down_count"))
+                    total_amount = _breadth_amount(item.get("today_amount"))
+                    for field_name, value in (
+                        ("up_count", up_count),
+                        ("down_count", down_count),
+                        ("flat_count", flat_count),
+                        ("limit_up_count", limit_up_count),
+                        ("limit_down_count", limit_down_count),
+                        ("total_amount", total_amount),
+                    ):
+                        if value is None:
+                            issues.append(Problem("missing_input", "当日市场概况缺少该字段。", field=field_name))
+                stats = ladder_by_day.get(day)
+                if stats is None:
+                    broken_limit_count = None
+                    highest_board = None
+                    issues.append(Problem("missing_input", "当日涨跌停明细缺失。", field="broken_limit_count"))
+                    issues.append(Problem("missing_input", "当日涨跌停明细缺失。", field="highest_board"))
+                else:
+                    broken_limit_count, highest_board, row_issues = stats
+                    issues.extend(row_issues)
+                records.append(
+                    _build_market_breadth(
+                        day,
+                        evidence,
+                        up_count=up_count,
+                        down_count=down_count,
+                        flat_count=flat_count,
+                        limit_up_count=limit_up_count,
+                        limit_down_count=limit_down_count,
+                        broken_limit_count=broken_limit_count,
+                        highest_board=highest_board,
+                        total_amount=total_amount,
+                        issues=issues,
+                    )
+                )
+            return MarketBreadthHistory(evidence, tuple(records))
 
         return self._slot.run(deadline, collect, stop=stop)
 
