@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tradedag-eltdx"
-version = "2.0.0"
+version = "1.3.0"
 description = "TradeDAG Eltdx 行情与选股来源插件"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -28,7 +28,7 @@ name = "Eltdx 行情与选股"
 framework_version = 2
 
 [tool.tradedag.capabilities]
-market = 4
+market = 3
 sources = 1
 
 [tool.setuptools]
