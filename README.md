@@ -31,12 +31,12 @@
 ## 协议与口径说明
 
 - 龙虎榜使用 `CWServ.tdxsj_lhbd_lhbzl` 的指定日模式，核对返回日期，过滤北交所和可转债，按证券去重。两市均有有效记录才按完整名单处理，这是近期数据的工程判断，不是上游完整性保证；空榜和单市场榜单不判定为未上榜。
-- 全市场广度实时截面（`market_breadth`）通过 `helpers.market_stat()`（`sh880005`/`sh880001`/`sh880006`）读取上涨、下跌、平盘、涨停、跌停家数与全市场成交额（单位元），再结合当日 `f10.limit_up_down_list` 明细计算炸板家数与最高连板数（优先取服务端 `highest_board_level`，缺省时回退涨停行 `board_level` 最大值）。采集时点 `Stamp.received_at` 在两次上游请求均完成后记录，避免首段耗时立即耗尽宿主缓存新鲜度。明细尚未就绪、日期不符、含未识别状态或单个连板单元格无效时保留已核实统计字段与炸板家数，对缺失或失败字段记录字段级 `Problem`，绝不补零；上涨占比 `up / (up + down + flat)` 与封板率 `limit_up / (limit_up + broken)` 使用 `0..1` 比例口径，分母为零或依赖缺失/失败时返回 `None` 并附原因。主统计读取失败、回包无效、超时或协作停止时整体拒绝。
-- 全市场广度历史日线（`market_breadth_history`）调用 `f10.limit_up_down_list(..., include_summary=True)`，按 `market_overview`（`N002`–`N007`，成交额单位元）与逐股明细汇总已收盘交易日（对请求 `days` 去重，包含北京时间 15:00 当刻且不晚于 `as_of` 与当前时刻）并按交易日升序对齐。单日部分字段或单个连板单元格缺失/无效时保留其余已核实字段与字段级 `Problem`；完全缺席日期不补零，闭市请求窗口无任何有效记录、返回重复交易日、回包无效或传输失败时按 `read_failed` 拒绝，空闭市窗口仍核验协作停止信号与截止时点。全部广度读取均复用单客户端请求槽、绝对截止时点与协作停止信号。
+- 全市场广度实时截面（`market_breadth`）通过 `quotes.legacy()` 一次读取 `sh880005`、`sh880001`、`sh880006`，按市场与代码核对三条记录，不依赖返回顺序。缺行、重复或身份不符均整体拒绝。再结合当日 `f10.limit_up_down_list` 明细计算炸板家数与最高连板数。明细仅在成功且有效但当日尚无数据时视为未就绪；网络异常、`ok=False`、非法响应均整体拒绝。最高连板优先取服务端 `highest_board_level`，回退时要求每条涨停行均有有效 `board_level`。比例使用 `0..1` 口径，缺失字段不补零。
+- 全市场广度历史日线（`market_breadth_history`）调用 `f10.limit_up_down_list(..., include_summary=True)`，按概况与明细逐日对齐已收盘交易日。单日部分字段缺失仍保留字段级 `Problem`；请求窗口中缺少整日或出现空壳日、重复交易日、无效回包或传输失败时按 `read_failed` 拒绝。全部广度读取复用单客户端请求槽、绝对截止时点与协作停止信号。
 - `eltdx` 3.4.2 广度接口的上游限制：
-  - `helpers.market_stat()` 依赖 `sh880005`/`sh880001`/`sh880006` 伪指数的批量 `0x053e` 位置映射，上游缺行时存在补零风险，插件无法从返回值区分真实零值与缺行补零。
+  - 按 Python SDK 的 `round(值)` 口径直接取整，不乘 10，保留真实零值。`sh880005` 的最新价、开盘价、最低价分别表示上涨、下跌、平盘家数，`amount` 为成交额（元）；`sh880006` 的最新价、开盘价分别表示涨停、跌停家数。`sh880001` 仅核验身份，不返回总市值。
   - `f10.limit_up_down_list()` 走独立 HTTP `7615` 网关（非实时行情通道），拥有独立的客户端超时（默认 `8.0s`）；`F10Client._post` 会将 `TimeoutError` 封装为 `TransportError("TQLEX request timed out...")` 而非 `ResponseTimeoutError`，插件据此识别超时并直接以 `timeout` 拒绝而不重试。此外，Python `eltdx` 3.4.2 的 `LimitBoardLadder` 不暴露 `summary_ok` 字段，仅能依据 `ok`、`market_overview` 与逐行记录校验有效性。
-  - 实时截面中 `limit_up_count` 来自 `helpers.market_stat()`，`broken_limit_count` 来自 `f10.limit_up_down_list()`，两者源自不同接口与时刻，盘中可能出现口径差异；`highest_board` 优先采用服务端 `zglb`（`highest_board_level`），仅在该字段缺失时回退为涨停行 `board_level` 最大值。
+  - 实时截面中 `limit_up_count` 来自 `sh880006`，`broken_limit_count` 来自 `f10.limit_up_down_list()`，两者源自不同接口与时刻，盘中可能出现口径差异。
 
 - 逐日涨停事件优先采信明确命中的封板与炸板记录。通过 `closing_limits` 和 `LimitBasis` 扩展，名单缺席可按证券补算已收盘状态，要求连续两个交易日的有效不复权日线、上市日期和权益变动记录。按除权除息修正参考价，再与当日报价共用涨跌停价计算规则。推算依据随 `stamp.limit_basis` 返回，开板次数和封单金额仍取原始记录。
 - 上市前五个交易日、日线断档、上市日期缺失、价格越界或规则无法确定时，补算保持未知。主板在 2026-07-06 前缺少历史风险警示身份，创业板在 2020-08-24 前缺少适用规则，这些日期仅采信原始事件。[上交所交易规则](https://www.sse.com.cn/lawandrules/sselawsrules2025/stocks/exchange/c/c_20260424_10816482.shtml)
