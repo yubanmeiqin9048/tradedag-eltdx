@@ -217,7 +217,7 @@ def test_source_modules_only_import_host_types_from_plugin_api_and_defer_eltdx()
     )
     host_violations: list[str] = []
     top_level_eltdx: list[str] = []
-    for path in sorted(PLUGIN_DIR.glob("*.py")):
+    for path in sorted((PLUGIN_DIR / "tradedag_eltdx").glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             modules: list[str] = []

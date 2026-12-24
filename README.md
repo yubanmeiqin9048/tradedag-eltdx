@@ -2,25 +2,23 @@
 
 `eltdx` 是 [TradeDAG](https://github.com/yubanmeiqin9048/TradeDAG) 的独立行情与选股来源插件。它提供沪深普通 A 股实时报价、五档盘口、开收盘最终竞价、辅助事实（名称、分类、停牌状态、股本、上市日期、所属行业）、历史 K 线及候选股票名单，并支持沪深指数参考证券（沪市 `000xxx`/`880xxx`、深市 `399xxx`）的实时报价、基础事实与历史 K 线读取。需要 Python 3.14+ 以及支持通用插件框架 v2、`app.plugin_api.market` v3 和 `app.plugin_api.sources` v1 的 TradeDAG 工作台。
 
-插件身份、语义化版本、框架主版本、Python 版本要求、依赖与能力统一由根目录 `plugin.toml` 静态声明（`plugin_id = "eltdx"`、`market = 3`、`sources = 1`）。
+插件身份、版本号、框架主版本、Python 版本要求、依赖、入口点与能力统一由根目录 `pyproject.toml`（`[project]`、`[project.entry-points."tradedag.plugins"]` 与 `[tool.tradedag]`）静态声明（`plugin_id = "eltdx"`、`market = 3`、`sources = 1`）。
 
 ## 安装与更新
 
-1. 将本仓库完整目录放入 `<工作台>/plugins/eltdx/`，或通过工作台插件管理界面从本机源码目录安装与同 ID 升级。
-2. 更新时可在保留原有配置与能力选用的前提下替换或升级同 ID 插件；宿主先启动并验证新实例，切换后等待旧轮次和在途请求结束，再关闭旧实例的底层客户端。
-3. 在工作台根目录运行：
+1. 本仓库是标准 Python 插件包（发行版名 `tradedag-eltdx`），可在工作台 **设置 → 插件与接入 → 安装插件** 中通过 Git 仓库、ZIP 安装包或本地目录安装与升级；也可在工作台虚拟环境中直接安装（开发调试使用 `-e` 可编辑链接）：
 
    ```powershell
-   .\.venv\Scripts\python.exe -m pip install plugins\eltdx
+   .\.venv\Scripts\python.exe -m pip install -e plugins\eltdx
    .\.venv\Scripts\python.exe -m app.plugin_api check plugins\eltdx
    ```
 
    ```bash
-   ./.venv/bin/python -m pip install plugins/eltdx
+   ./.venv/bin/python -m pip install -e plugins/eltdx
    ./.venv/bin/python -m app.plugin_api check plugins/eltdx
    ```
 
-   插件依赖在 `plugin.toml` 与 `pyproject.toml` 中均声明为 `eltdx>=3.4.2,<4`，`pip install` 只向当前虚拟环境安装依赖与元数据；插件源码仍由工作台从目录加载。离线检查通过后即可启用或重载；该检查不会调用 `start()`，也不会导入 `eltdx` 或建立网络连接。
+2. 更新时可在保留原有配置与能力选用的前提下升级同 ID 插件；宿主先启动并验证新实例，切换后等待旧轮次和在途请求结束，再关闭旧实例的底层客户端。离线检查不会调用 `start()`，也不会导入 `eltdx` 或建立网络连接。
 
 ## 配置与启用
 
