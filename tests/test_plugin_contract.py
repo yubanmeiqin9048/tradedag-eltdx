@@ -96,7 +96,7 @@ def test_plugin_metadata_and_config_validation() -> None:
 
         assert manifest.plugin_id == "eltdx"
         assert manifest.name == "Eltdx 行情与选股"
-        assert manifest.version == "1.3.0"
+        assert manifest.version == "2.0.0"
         assert manifest.framework_version == FRAMEWORK_VERSION == 2
         assert manifest.requires_python == ">=3.14"
         assert dict(manifest.capabilities) == CAPABILITY_VERSIONS
