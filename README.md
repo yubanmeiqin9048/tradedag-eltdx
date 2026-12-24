@@ -1,8 +1,8 @@
-# tradedag-eltdx（1.3.0 行情与选股来源插件）
+# tradedag-eltdx（2.0.0 行情与选股来源插件）
 
-`eltdx` 是 [TradeDAG](https://github.com/yubanmeiqin9048/TradeDAG) 的独立行情与选股来源插件。它提供沪深普通 A 股实时报价、五档盘口、开收盘最终竞价、辅助事实（名称、分类、停牌状态、股本、上市日期、所属行业）、历史 K 线及候选股票名单，并支持沪深指数参考证券（沪市 `000xxx`/`880xxx`、深市 `399xxx`）的实时报价、基础事实与历史 K 线读取。需要 Python 3.14+ 以及支持通用插件框架 v2、`app.plugin_api.market` v3 和 `app.plugin_api.sources` v1 的 TradeDAG 工作台。
+`eltdx` 是 [TradeDAG](https://github.com/yubanmeiqin9048/TradeDAG) 的独立行情与选股来源插件。它提供沪深普通 A 股实时报价、五档盘口、开收盘最终竞价、辅助事实（名称、分类、停牌状态、股本、上市日期、所属行业）、历史 K 线、全市场广度（当日实时截面与已收盘日线历史）及候选股票名单，并支持沪深指数参考证券（沪市 `000xxx`/`880xxx`、深市 `399xxx`）的实时报价、基础事实与历史 K 线读取。需要 Python 3.14+ 以及支持通用插件框架 v2、`app.plugin_api.market` v4 和 `app.plugin_api.sources` v1 的 TradeDAG 工作台。
 
-插件身份、版本号、框架主版本、Python 版本要求、依赖、入口点与能力统一由根目录 `pyproject.toml`（`[project]`、`[project.entry-points."tradedag.plugins"]` 与 `[tool.tradedag]`）静态声明（`plugin_id = "eltdx"`、`market = 3`、`sources = 1`）。
+插件身份、版本号、框架主版本、Python 版本要求、依赖、入口点与能力统一由根目录 `pyproject.toml`（`[project]`、`[project.entry-points."tradedag.plugins"]` 与 `[tool.tradedag]`）静态声明（`plugin_id = "eltdx"`、`market = 4`、`sources = 1`）。
 
 ## 安装与更新
 
@@ -31,6 +31,12 @@
 ## 协议与口径说明
 
 - 龙虎榜使用 `CWServ.tdxsj_lhbd_lhbzl` 的指定日模式，核对返回日期，过滤北交所和可转债，按证券去重。两市均有有效记录才按完整名单处理，这是近期数据的工程判断，不是上游完整性保证；空榜和单市场榜单不判定为未上榜。
+- 全市场广度实时截面（`market_breadth`）通过 `quotes.legacy()` 一次读取 `sh880005`、`sh880001`、`sh880006`，按市场与代码核对三条记录，不依赖返回顺序。缺行、重复或身份不符均整体拒绝。再结合当日 `f10.limit_up_down_list` 明细计算炸板家数与最高连板数。明细仅在成功且有效但当日尚无数据时视为未就绪；网络异常、`ok=False`、非法响应均整体拒绝。最高连板优先取服务端 `highest_board_level`，回退时要求每条涨停行均有有效 `board_level`。比例使用 `0..1` 口径，缺失字段不补零。
+- 全市场广度历史日线（`market_breadth_history`）调用 `f10.limit_up_down_list(..., include_summary=True)`，按概况与明细逐日对齐已收盘交易日。单日部分字段缺失仍保留字段级 `Problem`；请求窗口中缺少整日或出现空壳日、重复交易日、无效回包或传输失败时按 `read_failed` 拒绝。全部广度读取复用单客户端请求槽、绝对截止时点与协作停止信号。
+- `eltdx` 3.4.2 广度接口的上游限制：
+  - 按 Python SDK 的 `round(值)` 口径直接取整，不乘 10，保留真实零值。`sh880005` 的最新价、开盘价、最低价分别表示上涨、下跌、平盘家数，`amount` 为成交额（元）；`sh880006` 的最新价、开盘价分别表示涨停、跌停家数。`sh880001` 仅核验身份，不返回总市值。
+  - `f10.limit_up_down_list()` 走独立 HTTP `7615` 网关（非实时行情通道），拥有独立的客户端超时（默认 `8.0s`）；`F10Client._post` 会将 `TimeoutError` 封装为 `TransportError("TQLEX request timed out...")` 而非 `ResponseTimeoutError`，插件据此识别超时并直接以 `timeout` 拒绝而不重试。此外，Python `eltdx` 3.4.2 的 `LimitBoardLadder` 不暴露 `summary_ok` 字段，仅能依据 `ok`、`market_overview` 与逐行记录校验有效性。
+  - 实时截面中 `limit_up_count` 来自 `sh880006`，`broken_limit_count` 来自 `f10.limit_up_down_list()`，两者源自不同接口与时刻，盘中可能出现口径差异。
 
 - 逐日涨停事件优先采信明确命中的封板与炸板记录。通过 `closing_limits` 和 `LimitBasis` 扩展，名单缺席可按证券补算已收盘状态，要求连续两个交易日的有效不复权日线、上市日期和权益变动记录。按除权除息修正参考价，再与当日报价共用涨跌停价计算规则。推算依据随 `stamp.limit_basis` 返回，开板次数和封单金额仍取原始记录。
 - 上市前五个交易日、日线断档、上市日期缺失、价格越界或规则无法确定时，补算保持未知。主板在 2026-07-06 前缺少历史风险警示身份，创业板在 2020-08-24 前缺少适用规则，这些日期仅采信原始事件。[上交所交易规则](https://www.sse.com.cn/lawandrules/sselawsrules2025/stocks/exchange/c/c_20260424_10816482.shtml)
