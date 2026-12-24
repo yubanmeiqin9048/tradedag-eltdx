@@ -20,6 +20,16 @@ class EltdxErrorTypes:
     transport_errors: tuple[type[BaseException], ...] = (OSError,)
     timeout_errors: tuple[type[BaseException], ...] = (TimeoutError,)
 
+    def is_timeout(self, exc: BaseException) -> bool:
+        if isinstance(exc, self.timeout_errors):
+            return True
+        if not isinstance(exc, self.transport_errors):
+            return False
+        cause = exc.__cause__
+        if isinstance(cause, TimeoutError) or isinstance(getattr(cause, "reason", None), TimeoutError):
+            return True
+        return str(exc).startswith("TQLEX request timed out")
+
 
 def load_eltdx_errors(*, required: bool = True) -> EltdxErrorTypes:
     """
@@ -99,9 +109,11 @@ class Budget:
             try:
                 return operation()
             except self._errors.transport_errors as exc:
-                if attempt:
+                is_timeout = self._errors.is_timeout(exc)
+                wrapped_timeout = is_timeout and not isinstance(exc, self._errors.timeout_errors)
+                if attempt or wrapped_timeout:
                     logger.exception("eltdx.transport_failed", plugin_id="eltdx", attempt=attempt + 1)
-                    if isinstance(exc, self._errors.timeout_errors):
+                    if is_timeout:
                         raise _timeout() from None
                     raise Rejected(Problem("read_failed", "上游数据读取失败。")) from None
         raise AssertionError

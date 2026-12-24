@@ -1,4 +1,4 @@
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from threading import Event
 from types import SimpleNamespace as Row
@@ -29,8 +29,8 @@ def _ladder_row(
     trading_date: str,
     *,
     status: str = "limit_up",
-    board_level: int | None = 1,
-    highest_board_level: int | None = 5,
+    board_level: object = 1,
+    highest_board_level: object = 5,
     code: str = "000001",
     market: str = "SZ",
 ) -> Row:
@@ -97,6 +97,29 @@ def test_market_breadth_maps_all_ten_fields_and_ratios() -> None:
         plugin.close()
 
 
+def test_market_breadth_stamps_received_at_after_ladder_finishes() -> None:
+    clock = Clock(START)
+    client = sdk()
+
+    def slow_stat() -> Row:
+        clock.at += timedelta(seconds=1)
+        return _stat()
+
+    def slow_ladder(*_args: object, **_kwargs: object) -> Row:
+        clock.at += timedelta(seconds=4)
+        return _ladder(rows=(_ladder_row(START.date().isoformat(), status="broken", highest_board_level=3),))
+
+    client.helpers.market_stat.side_effect = slow_stat
+    client.f10.limit_up_down_list.side_effect = slow_ladder
+    plugin, cap = open_capability(clock, client)
+    try:
+        result = cap.market_breadth(END)
+        assert result.stamp.received_at == START + timedelta(seconds=5)
+        assert result.stamp.trading_date == START.date()
+    finally:
+        plugin.close()
+
+
 @pytest.mark.parametrize("failure_mode", ["not_ok", "transport", "bad_rows"])
 def test_market_breadth_degrades_only_ladder_fields_when_detail_fails(failure_mode: str) -> None:
     client = sdk()
@@ -155,6 +178,92 @@ def test_market_breadth_missing_or_mismatched_ladder_never_zero_fills(rows_case:
             "highest_board": "missing_input",
             "seal_rate": "missing_input",
         }
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize(
+    ("bad_field", "bad_value"),
+    [
+        ("highest_board_level", "--"),
+        ("highest_board_level", -1),
+        ("board_level", "N/A"),
+        ("board_level", 1.5),
+    ],
+)
+def test_market_breadth_degrades_only_highest_board_on_malformed_ladder_cell(bad_field: str, bad_value: object) -> None:
+    day_text = START.date().isoformat()
+    board_level: object = bad_value if bad_field == "board_level" else 3
+    highest_board_level: object = bad_value if bad_field == "highest_board_level" else None
+    client = sdk()
+    client.helpers.market_stat.return_value = _stat()
+    client.f10.limit_up_down_list.return_value = _ladder(
+        rows=(
+            _ladder_row(
+                day_text,
+                status="limit_up",
+                board_level=board_level,
+                highest_board_level=highest_board_level,
+                code="000001",
+            ),
+            _ladder_row(day_text, status="broken", board_level=None, highest_board_level=None, code="000002"),
+        )
+    )
+    plugin, cap = open_capability(Clock(START), client)
+    try:
+        result = cap.market_breadth(END)
+        assert result.broken_limit_count == 1
+        assert result.seal_rate == Decimal(60) / Decimal(61)
+        assert result.highest_board is None
+        by_field = {problem.field: problem.code for problem in result.problems}
+        assert by_field == {"highest_board": "missing_input"}
+    finally:
+        plugin.close()
+
+
+def test_market_breadth_prefers_valid_highest_board_level_over_malformed_board_level() -> None:
+    day_text = START.date().isoformat()
+    client = sdk()
+    client.helpers.market_stat.return_value = _stat()
+    client.f10.limit_up_down_list.return_value = _ladder(
+        rows=(
+            _ladder_row(day_text, status="limit_up", board_level="N/A", highest_board_level=None, code="000001"),
+            _ladder_row(day_text, status="broken", board_level=None, highest_board_level=3, code="000002"),
+        )
+    )
+    plugin, cap = open_capability(Clock(START), client)
+    try:
+        result = cap.market_breadth(END)
+        assert result.broken_limit_count == 1
+        assert result.highest_board == 3
+        assert result.problems == ()
+    finally:
+        plugin.close()
+
+
+def test_market_breadth_history_isolates_malformed_ladder_cell_to_single_day_field() -> None:
+    day1 = date(2026, 11, 18)
+    day2 = date(2026, 11, 19)
+    client = sdk()
+    client.f10.limit_up_down_list.return_value = _ladder(
+        overview=(_overview_item("20261118"), _overview_item("20261119")),
+        rows=(
+            _ladder_row("2026-11-18", status="limit_up", board_level=4, highest_board_level=4, code="000001"),
+            _ladder_row("2026-11-19", status="limit_up", board_level="--", highest_board_level=None, code="000002"),
+            _ladder_row("2026-11-19", status="broken", board_level=None, highest_board_level=None, code="000003"),
+        ),
+    )
+    plugin, cap = open_capability(Clock(START), client)
+    try:
+        history = cap.market_breadth_history((day1, day2), START, END)
+        r1, r2 = history.records
+        assert (r1.trading_date, r1.highest_board, r1.broken_limit_count, r1.problems) == (day1, 4, 0, ())
+        assert r2.trading_date == day2
+        assert r2.up_count == 3000
+        assert r2.broken_limit_count == 1
+        assert r2.highest_board is None
+        by_field = {problem.field: problem.code for problem in r2.problems}
+        assert by_field == {"highest_board": "missing_input"}
     finally:
         plugin.close()
 
@@ -261,6 +370,50 @@ def test_market_breadth_rejects_invalid_primary_stat(bad_stat: object) -> None:
             cap.market_breadth(END)
         assert caught.value.problem.code == "read_failed"
         client.f10.limit_up_down_list.assert_not_called()
+    finally:
+        plugin.close()
+
+
+def test_market_breadth_rejects_f10_wrapped_timeout_without_retry_or_degradation() -> None:
+    from eltdx.exceptions import TransportError
+
+    client = sdk()
+    client.helpers.market_stat.return_value = _stat()
+    plugin, cap = open_capability(Clock(START), client)
+    try:
+        plain = TransportError("TQLEX request timed out for CWServ.cfg_fx_lbtt")
+        chained = TransportError("TQLEX request timed out for CWServ.cfg_fx_lbtt")
+        chained.__cause__ = TimeoutError("timed out")
+        for exc in (plain, chained):
+            client.f10.limit_up_down_list.reset_mock()
+            client.f10.limit_up_down_list.side_effect = exc
+            with pytest.raises(Rejected) as timed_out:
+                cap.market_breadth(END)
+            assert timed_out.value.problem.code == "timeout"
+            assert client.f10.limit_up_down_list.call_count == 1
+
+            client.f10.limit_up_down_list.reset_mock()
+            client.f10.limit_up_down_list.side_effect = exc
+            with pytest.raises(Rejected) as hist_timed_out:
+                cap.market_breadth_history((date(2026, 11, 18),), START, END)
+            assert hist_timed_out.value.problem.code == "timeout"
+            assert client.f10.limit_up_down_list.call_count == 1
+
+        client.f10.limit_up_down_list.reset_mock()
+        client.f10.limit_up_down_list.side_effect = TransportError("TQLEX HTTP error 502 for CWServ.cfg_fx_lbtt")
+        degraded = cap.market_breadth(END)
+        assert degraded.broken_limit_count is None
+        assert {p.field: p.code for p in degraded.problems} == {
+            "broken_limit_count": "read_failed",
+            "highest_board": "read_failed",
+            "seal_rate": "read_failed",
+        }
+
+        client.f10.limit_up_down_list.reset_mock()
+        client.f10.limit_up_down_list.side_effect = TransportError("TQLEX HTTP error 502 for CWServ.cfg_fx_lbtt")
+        with pytest.raises(Rejected) as http_failed:
+            cap.market_breadth_history((date(2026, 11, 18),), START, END)
+        assert http_failed.value.problem.code == "read_failed"
     finally:
         plugin.close()
 
@@ -519,6 +672,65 @@ def test_market_breadth_history_honors_stop_signal_and_deadline() -> None:
             cap.market_breadth_history((day1,), START, START)
         assert expired.value.problem.code == "timeout"
         client.f10.limit_up_down_list.assert_not_called()
+
+        with pytest.raises(Rejected) as empty_stopped:
+            cap.market_breadth_history((START.date(),), START, END, stop=stop)
+        assert empty_stopped.value.problem.code == "timeout"
+        client.f10.limit_up_down_list.assert_not_called()
+
+        with pytest.raises(Rejected) as empty_expired:
+            cap.market_breadth_history((START.date(),), START, START)
+        assert empty_expired.value.problem.code == "timeout"
+        client.f10.limit_up_down_list.assert_not_called()
+
+        stop_mid = Event()
+
+        def ladder_then_stop(*_args: object, **_kwargs: object) -> Row:
+            stop_mid.set()
+            return _ladder(overview=(_overview_item("20261118"),))
+
+        client.f10.limit_up_down_list.side_effect = ladder_then_stop
+        with pytest.raises(Rejected) as stopped_mid:
+            cap.market_breadth_history((day1,), START, END, stop=stop_mid)
+        assert stopped_mid.value.problem.code == "timeout"
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize(
+    "raw_date",
+    [
+        "2026/11/19",
+        "2026-11-19 00:00:00",
+        datetime(2026, 11, 18, 16, 0, tzinfo=UTC),
+    ],
+)
+def test_market_breadth_history_parses_common_date_formats_and_utc_datetimes(raw_date: object) -> None:
+    day = date(2026, 11, 19)
+    client = sdk()
+    client.f10.limit_up_down_list.return_value = _ladder(
+        overview=(_overview_item(raw_date),),
+        rows=(
+            Row(
+                trading_date=raw_date,
+                trading_date_value=raw_date,
+                status="broken",
+                board_level=None,
+                highest_board_level=4,
+                code="000001",
+                market="SZ",
+            ),
+        ),
+    )
+    plugin, cap = open_capability(Clock(START), client)
+    try:
+        history = cap.market_breadth_history((day,), START, END)
+        (record_item,) = history.records
+        assert record_item.trading_date == day
+        assert record_item.up_count == 3000
+        assert record_item.broken_limit_count == 1
+        assert record_item.highest_board == 4
+        assert record_item.problems == ()
     finally:
         plugin.close()
 
