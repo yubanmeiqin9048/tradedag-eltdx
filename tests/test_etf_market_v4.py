@@ -493,6 +493,89 @@ def test_facts_distinguishes_unsupported_and_unknown_directory_categories() -> N
         plugin.close()
 
 
+def test_facts_non_matching_directory_category_with_non_stock_multiple_or_decimal_reports_unsupported_not_read_failed() -> (
+    None
+):
+    client = sdk()
+    mac_reader = Mock(return_value={})
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else (
+            [
+                Row(
+                    exchange="sh",
+                    code="510300",
+                    name="错配债券ETF号段",
+                    category="bond",
+                    multiple=10,
+                    decimal=2,
+                ),
+                _etf_dir_row(SH_551_ETF, name="异常倍率ETF", multiple=10, decimal=3),
+                _etf_dir_row(SH_STAR_588_ETF, name="异常小数ETF", multiple=100, decimal=2),
+            ]
+            if market == "sh"
+            else [
+                record(name="错配债券A股号段", category="bond", multiple=10, decimal=2),
+            ]
+        )
+    )
+    client.quotes.legacy.side_effect = lambda codes: [
+        Row(exchange=codes[0][:2], code=codes[0][2:], trading_status_raw=0)
+    ]
+    plugin, cap = open_capability(Clock(), client, mac_reader=mac_reader)
+    try:
+        etf_bond = cap.facts(SH_ETF, END)
+        assert (
+            etf_bond.security.name,
+            etf_bond.ordinary_a_share,
+            etf_bond.exchange_traded_etf,
+            etf_bond.t_plus_zero,
+        ) == ("错配债券ETF号段", False, False, None)
+
+        stock_bond = cap.facts(STOCK, END)
+        assert (
+            stock_bond.security.name,
+            stock_bond.ordinary_a_share,
+            stock_bond.exchange_traded_etf,
+            stock_bond.t_plus_zero,
+        ) == ("错配债券A股号段", False, False, None)
+
+        for bad_etf in (SH_551_ETF, SH_STAR_588_ETF):
+            with pytest.raises(Rejected) as err:
+                cap.facts(bad_etf, END)
+            assert err.value.problem.code == "read_failed"
+            assert err.value.problem.subject == bad_etf
+
+        batch = cap.facts_many(
+            (SH_ETF, STOCK, SH_551_ETF, SH_STAR_588_ETF),
+            END,
+            fields=("name", "ordinary_a_share", "exchange_traded_etf", "t_plus_zero"),
+        )
+        batch_etf_bond = batch[SH_ETF]
+        assert isinstance(batch_etf_bond, SecurityFacts)
+        assert (batch_etf_bond.ordinary_a_share, batch_etf_bond.exchange_traded_etf, batch_etf_bond.t_plus_zero) == (
+            False,
+            False,
+            None,
+        )
+        batch_stock_bond = batch[STOCK]
+        assert isinstance(batch_stock_bond, SecurityFacts)
+        assert (
+            batch_stock_bond.ordinary_a_share,
+            batch_stock_bond.exchange_traded_etf,
+            batch_stock_bond.t_plus_zero,
+        ) == (False, False, None)
+        for bad_etf in (SH_551_ETF, SH_STAR_588_ETF):
+            bad_entry = batch[bad_etf]
+            assert isinstance(bad_entry, Problem)
+            assert bad_entry.code == "read_failed" and bad_entry.subject == bad_etf
+
+        mac_reader.assert_not_called()
+    finally:
+        plugin.close()
+
+
 def test_facts_many_skips_finance_and_industry_for_etfs_and_batches_mac_t0() -> None:
     client = sdk()
     listed = date(1991, 4, 3)
@@ -772,6 +855,62 @@ def test_quote_many_iopv_mac_outage_attaches_field_problem_without_losing_last_p
             "iopv",
             SH_ETF,
         )
+    finally:
+        plugin.close()
+
+
+def test_quote_many_skips_mac_iopv_and_iopv_problem_when_directory_confirms_non_etf() -> None:
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else (
+            [
+                _etf_dir_row(SH_ETF, name="沪深300ETF"),
+                Row(
+                    exchange="sh",
+                    code="551000",
+                    name="错配债券",
+                    category="bond",
+                    multiple=10,
+                    decimal=2,
+                ),
+            ]
+            if market == "sh"
+            else []
+        )
+    )
+    client.quotes.get_snapshots.side_effect = lambda codes, **_kw: [
+        _etf_snapshot(Security("SH", code[2:]), last=1.234) for code in codes
+    ]
+    mac_reader = Mock(return_value={SH_ETF: {"iopv": 1.2345}})
+    plugin, cap = open_capability(Clock(), client, mac_reader=mac_reader)
+    try:
+        bond_only = cap.quote_many((SH_551_ETF,), END, fields=("last", "iopv"))[SH_551_ETF]
+        assert isinstance(bond_only, Quote)
+        assert bond_only.iopv is None
+        assert bond_only.problems == ()
+        mac_reader.assert_not_called()
+
+        mixed = cap.quote_many((SH_ETF, SH_551_ETF), END, fields=("last", "iopv"))
+        etf_q = mixed[SH_ETF]
+        bond_q = mixed[SH_551_ETF]
+        assert isinstance(etf_q, Quote) and etf_q.iopv == Decimal("1.2345") and etf_q.problems == ()
+        assert isinstance(bond_q, Quote) and bond_q.iopv is None and bond_q.problems == ()
+        assert mac_reader.call_count == 1
+        assert mac_reader.call_args.args[0] == (SH_ETF,)
+
+        mac_reader.reset_mock()
+        mac_reader.side_effect = OSError("mac outage")
+        failed = cap.quote_many((SH_ETF, SH_551_ETF), END, fields=("last", "iopv"))
+        failed_etf = failed[SH_ETF]
+        failed_bond = failed[SH_551_ETF]
+        assert isinstance(failed_etf, Quote) and failed_etf.iopv is None
+        assert [(p.code, p.field, p.subject) for p in failed_etf.problems] == [("read_failed", "iopv", SH_ETF)]
+        assert isinstance(failed_bond, Quote) and failed_bond.iopv is None
+        assert failed_bond.problems == ()
+        assert mac_reader.call_count == 1
+        assert mac_reader.call_args.args[0] == (SH_ETF,)
     finally:
         plugin.close()
 
