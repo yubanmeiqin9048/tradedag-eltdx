@@ -1,8 +1,11 @@
+import math
 from collections import OrderedDict
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any
+from itertools import cycle
+from typing import Any, Literal
 
 from app.plugin_api import (
     Bar,
@@ -18,6 +21,9 @@ from app.plugin_api import (
     Security,
     SecurityFacts,
     Stamp,
+    is_etf_security,
+    is_ordinary_stock,
+    price_tick,
 )
 from app.plugin_api.market import AuctionResult, AuctionSession, DragonBoard, MarketCapability, StopSignal
 
@@ -25,11 +31,45 @@ from .transport import Budget, EltdxErrorTypes, RequestSlot
 from .values import BEIJING, check_identity, is_index, make_stamp, market_symbol, number, symbol
 
 type Prices = tuple[Decimal | None, Decimal | None]
+type MacQuoteReader = Callable[[tuple[Security, ...], tuple[str, ...], Budget], dict[Security, dict[str, Any]]]
+
+
+@dataclass(frozen=True)
+class _DirectoryInfo:
+    name: str | None
+    ordinary_a_share: bool | None
+    exchange_traded_etf: bool | None
+
+
+class _DirectoryInvalid(Exception):
+    def __init__(self, problem: Problem) -> None:
+        super().__init__(problem.message)
+        self.problem = problem
+
+
+def _validate_directory_row(security: Security, row: Any) -> None:
+    if is_index(security):
+        return
+    multiple = getattr(row, "multiple", None)
+    if multiple is not None and (type(multiple) is not int or multiple != 100):
+        raise _DirectoryInvalid(Problem("read_failed", "证券目录每手数量倍率无效。", subject=security))
+    decimal = getattr(row, "decimal", None)
+    if decimal is not None:
+        expected = 3 if is_etf_security(security) else 2
+        if type(decimal) is not int or decimal != expected:
+            raise _DirectoryInvalid(Problem("read_failed", "证券目录价格小数位与品种不符。", subject=security))
+
 
 _FINANCE_FIELDS = {"circulating_shares", "total_shares", "listing_date"}
+_DIRECTORY_INFO_FIELDS = {"name", "ordinary_a_share", "exchange_traded_etf", "t_plus_zero"}
 _LIMIT_FIELDS = {"upper_limit", "lower_limit"}
 _ADJUST = {"none": "none", "forward": "qfq", "backward": "hfq"}
 _CENT = Decimal("0.01")
+_IOPV_QUANT = Decimal("0.0001")
+_MAC_MARKETS: dict[str, int] = {"SZ": 0, "SH": 1}
+_MAC_EXCHANGES: dict[int, Literal["SH", "SZ"]] = {0: "SZ", 1: "SH"}
+_MAC_BATCH_SIZE = 80
+_T0_TAG_BIT = 0x80000
 _STAR_MARKET_CODE_PREFIX = "688"
 _CHINEXT_CODE_PREFIXES = ("300", "301")
 _CHINEXT_LIMIT_REFORM_DATE = date(2020, 8, 24)
@@ -173,6 +213,20 @@ def _date_value(value: Any) -> date | None:
     return None
 
 
+def _auction_price(security: Security, tick: Any) -> Decimal | None:
+    tick_unit = price_tick(security)
+    raw_acc = getattr(tick, "price_acc_raw", None)
+    if type(raw_acc) is int:
+        if raw_acc < 0:
+            return None
+        if raw_acc > 0:
+            return Decimal(raw_acc) * tick_unit
+    price = number(getattr(tick, "price", None), price=True)
+    if price is None or not price.is_finite() or price <= 0 or price != price.quantize(tick_unit, ROUND_HALF_UP):
+        return None
+    return price
+
+
 def _is_suspended(bits: int | None) -> bool | None:
     """
     按 `0x053e` 交易状态字低六位判定停牌；深市非连续竞价间歇期低六位为 `0x34`–`0x36`（含 `0x20` 位），不能误判为停牌。
@@ -180,6 +234,81 @@ def _is_suspended(bits: int | None) -> bool | None:
     if bits is None:
         return None
     return (bits & 0x3F) == 0x20
+
+
+def _parse_t_plus_zero(fields: dict[str, Any] | None) -> bool | None:
+    if not fields:
+        return None
+    flags = fields.get("stock_tag_flags")
+    if type(flags) is not int or flags < 0:
+        return None
+    return bool(flags & _T0_TAG_BIT)
+
+
+def _parse_iopv(value: Any) -> Decimal | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    decimal_value = value if isinstance(value, Decimal) else Decimal(str(value))
+    if not decimal_value.is_finite() or decimal_value <= 0:
+        return None
+    quantized = decimal_value.quantize(_IOPV_QUANT, ROUND_HALF_UP)
+    return quantized if quantized > 0 else None
+
+
+def native_mac_reader() -> MacQuoteReader:
+    """
+    惰性加载 MAC 自定义字段报价（0x122B），按每批最多 80 只证券读取标签位与实时 IOPV。
+
+    :return: 按证券列表、字段集合与预算查询 MAC 报价字段的函数。
+    """
+    hosts = cycle(())
+    hosts_initialized = False
+
+    def read_mac(
+        securities: tuple[Security, ...],
+        fields: tuple[str, ...],
+        budget: Budget,
+    ) -> dict[Security, dict[str, Any]]:
+        nonlocal hosts, hosts_initialized
+        from eltdx import mac
+        from eltdx.mac.commands import SymbolQuotesCmd
+        from eltdx.mac.hosts import MAC_HOSTS, MAC_PORT
+
+        if not hosts_initialized:
+            hosts = cycle(MAC_HOSTS)
+            hosts_initialized = True
+        bits = []
+        if "t_plus_zero" in fields:
+            bits.append(mac.FieldBit.STOCK_TAG_FLAGS)
+        if "iopv" in fields:
+            bits.append(mac.FieldBit.IOPV)
+        if not securities or not bits:
+            return {}
+        selection = mac.FieldSelection(*bits)
+        expected = set(securities)
+
+        def collect() -> dict[Security, dict[str, Any]]:
+            parsed: dict[Security, dict[str, Any]] = {}
+            with mac.MacConnection(next(hosts), MAC_PORT, min(4.0, budget.remaining())) as connection:
+                for offset in range(0, len(securities), _MAC_BATCH_SIZE):
+                    budget.remaining()
+                    batch = securities[offset : offset + _MAC_BATCH_SIZE]
+                    stocks = [(_MAC_MARKETS[sec.market], sec.code) for sec in batch]
+                    rows = connection.execute(SymbolQuotesCmd(stocks, selection))
+                    for row in rows:
+                        market = _MAC_EXCHANGES.get(row.market)
+                        if market is None or not isinstance(row.code, str) or len(row.code) != 6:
+                            continue
+                        ident = Security(market, row.code)
+                        if ident in expected:
+                            parsed[ident] = dict(row.fields)
+            return parsed
+
+        return budget.read(collect)
+
+    return read_mac
 
 
 class EltdxMarketCapability(MarketCapability):
@@ -191,6 +320,7 @@ class EltdxMarketCapability(MarketCapability):
         slot: RequestSlot,
         source: str = "eltdx",
         errors: EltdxErrorTypes | None = None,
+        mac_reader: MacQuoteReader | None = None,
     ) -> None:
         self.clock = clock
         self._client = client
@@ -205,6 +335,7 @@ class EltdxMarketCapability(MarketCapability):
             ArithmeticError,
         )
         self._slot = slot
+        self._mac_reader = mac_reader
         self._directory: OrderedDict[tuple[str, date], dict[str, list[Any]]] = OrderedDict()
 
     def _stamp(self, source_time: datetime | None = None) -> Stamp:
@@ -330,7 +461,8 @@ class EltdxMarketCapability(MarketCapability):
             return None
 
         def collect(budget: Budget) -> LimitEvents | None:
-            name, ordinary = self._security_info(security, self.clock.now().astimezone(BEIJING).date(), budget)
+            info = self._security_info(security, self.clock.now().astimezone(BEIJING).date(), budget)
+            name, ordinary = info.name, info.ordinary_a_share
             observed = replace(security, name=name)
             finance = budget.read(lambda: self._client.corporate.finance_batch([code], on_missing="skip"))
             if len(finance.records) != 1:
@@ -432,21 +564,28 @@ class EltdxMarketCapability(MarketCapability):
             self._directory.popitem(last=False)
         return rows
 
-    def _security_info(self, security: Security, day: date, budget: Budget) -> tuple[str | None, bool | None]:
+    def _security_info(self, security: Security, day: date, budget: Budget) -> _DirectoryInfo:
         matches = self._codes(security.market, day, budget).get(security.code)
         if not matches:
-            return None, None
+            return _DirectoryInfo(None, None, None)
         row = _one(matches, security)
+        _validate_directory_row(security, row)
         name = row.name.strip() if row.name else None
         category = getattr(row, "category", None)
-        return name or None, category == "a_share" if category and category != "unknown" else None
+        if not category or category == "unknown":
+            return _DirectoryInfo(name or None, None, None)
+        if category == "a_share":
+            return _DirectoryInfo(name or None, is_ordinary_stock(security), False)
+        if category == "etf":
+            return _DirectoryInfo(name or None, False, is_etf_security(security))
+        return _DirectoryInfo(name or None, False, False)
 
     def _quote_name(
         self, security: Security, day: date, budget: Budget
     ) -> tuple[str | None, bool | None, list[Problem]]:
         try:
-            name, ordinary = self._security_info(security, day, budget)
-            return name, ordinary, []
+            info = self._security_info(security, day, budget)
+            return info.name, info.ordinary_a_share, []
         except self._soft_errors:
             budget.remaining()
             return (
@@ -530,6 +669,13 @@ class EltdxMarketCapability(MarketCapability):
         at = datetime.combine(day, time(9, 25) if session == "open" else time(15), BEIJING)
         if day != now.date() or now < at:
             raise Rejected(Problem("missing_input", "仅可核实当日已结束的竞价。", subject=security))
+        if is_etf_security(security) or (security.market, day) in self._directory:
+            try:
+                self._security_info(security, day, budget)
+            except _DirectoryInvalid as exc:
+                raise Rejected(exc.problem) from None
+            except self._soft_errors:
+                budget.remaining()
         page = budget.read(lambda: self._client.trades.today(code))
         check_identity(page, security)
         now_minutes = now.hour * 60 + now.minute
@@ -559,9 +705,7 @@ class EltdxMarketCapability(MarketCapability):
             problem = Problem("missing_input", "当日明细无法核实唯一的最终竞价成交。", subject=security)
             return AuctionResult(security, self._stamp(), session, None, None, problem)
         tick = matches[0]
-        price = number(tick.price, price=True)
-        if price is not None and (not price.is_finite() or price <= 0):
-            price = None
+        price = _auction_price(security, tick)
         shares = tick.volume * 100 if type(tick.volume) is int and tick.volume >= 0 else None
         problem = None
         if price is None or shares is None:
@@ -583,15 +727,22 @@ class EltdxMarketCapability(MarketCapability):
 
         def collect(budget: Budget) -> Quote:
             day = self.clock.now().astimezone(BEIJING).date()
-            if index_mode:
-                try:
-                    name, _ = self._security_info(security, day, budget)
-                except self._soft_errors:
-                    budget.remaining()
-                    name = None
-                ordinary, issues = False, []
-            else:
-                name, ordinary, issues = self._quote_name(security, day, budget)
+            try:
+                if index_mode:
+                    try:
+                        info = self._security_info(security, day, budget)
+                        name = info.name
+                    except self._soft_errors:
+                        budget.remaining()
+                        name = None
+                    ordinary, issues = False, []
+                elif is_etf_security(security):
+                    info = self._security_info(security, day, budget)
+                    name, ordinary, issues = info.name, info.ordinary_a_share, []
+                else:
+                    name, ordinary, issues = self._quote_name(security, day, budget)
+            except _DirectoryInvalid as exc:
+                raise Rejected(exc.problem) from None
             raw = _one(budget.read(lambda: self._client.quotes.get_snapshots([code])), security)
             result = self._snapshot(security, raw, name, ordinary, issues)
             if index_mode:
@@ -640,27 +791,57 @@ class EltdxMarketCapability(MarketCapability):
         if not securities:
             return {}
         limits = bool(set(fields) & _LIMIT_FIELDS)
+        need_iopv = "iopv" in fields
 
         def collect(budget: Budget) -> dict[Security, Quote | Problem]:
             day = self.clock.now().astimezone(BEIJING).date()
             result: dict[Security, Quote | Problem] = {}
             for offset in range(0, len(securities), 80):
                 batch = securities[offset : offset + 80]
-                names = (
-                    {security: self._quote_name(security, day, budget) for security in batch if not is_index(security)}
-                    if limits
-                    else {}
-                )
-                codes = [market_symbol(security) for security in batch]
+                names: dict[Security, tuple[str | None, bool | None, list[Problem]]] = {}
+                valid_batch: list[Security] = []
+                for security in batch:
+                    try:
+                        if is_etf_security(security):
+                            info = self._security_info(security, day, budget)
+                            if limits:
+                                names[security] = (info.name, info.ordinary_a_share, [])
+                        elif limits and not is_index(security):
+                            names[security] = self._quote_name(security, day, budget)
+                    except _DirectoryInvalid as exc:
+                        result[security] = exc.problem
+                        continue
+                    valid_batch.append(security)
+                if not valid_batch:
+                    continue
+                codes = [market_symbol(security) for security in valid_batch]
                 response = budget.read(lambda codes=codes: self._client.quotes.get_snapshots(codes, on_missing="skip"))
                 received_at = self.clock.now()
                 records = _indexed(response)
-                for security in batch:
+                if need_iopv:
+                    etf_targets = tuple(
+                        Security(sec.market, sec.code) for sec in valid_batch if sec in records and is_etf_security(sec)
+                    )
+                    iopv_map, iopv_failed = self._read_iopv(etf_targets, budget)
+                else:
+                    iopv_map, iopv_failed = {}, False
+                for security in valid_batch:
                     if security not in records:
                         result[security] = _missing(security)
                         continue
                     name, ordinary, issues = names.get(security, (None, None, []))
+                    issues = list(issues)
+                    iopv_value: Decimal | None = None
+                    if need_iopv and is_etf_security(security):
+                        if iopv_failed:
+                            issues.append(
+                                Problem("read_failed", "实时 IOPV 读取失败。", subject=security, field="iopv")
+                            )
+                        else:
+                            iopv_value = iopv_map.get(security)
                     quote = self._snapshot(security, records[security], name, ordinary, issues, received_at)
+                    if iopv_value is not None:
+                        quote = replace(quote, iopv=iopv_value)
                     if is_index(security):
                         result[security] = quote
                         continue
@@ -689,6 +870,28 @@ class EltdxMarketCapability(MarketCapability):
 
         return self._slot.run(deadline, collect, stop=stop)
 
+    def _read_t_plus_zero(self, securities: tuple[Security, ...], budget: Budget) -> dict[Security, bool | None]:
+        if not securities or self._mac_reader is None:
+            return {}
+        try:
+            raw = self._mac_reader(securities, ("t_plus_zero",), budget)
+        except (*self._soft_errors, *self._errors.transport_errors):
+            budget.remaining()
+            return {}
+        return {security: _parse_t_plus_zero(raw.get(security)) for security in securities}
+
+    def _read_iopv(
+        self, securities: tuple[Security, ...], budget: Budget
+    ) -> tuple[dict[Security, Decimal | None], bool]:
+        if not securities or self._mac_reader is None:
+            return {}, False
+        try:
+            raw = self._mac_reader(securities, ("iopv",), budget)
+        except (*self._soft_errors, *self._errors.transport_errors):
+            budget.remaining()
+            return {}, True
+        return {security: _parse_iopv((raw.get(security) or {}).get("iopv")) for security in securities}, False
+
     def facts(
         self,
         security: Security,
@@ -698,11 +901,11 @@ class EltdxMarketCapability(MarketCapability):
         stop: StopSignal | None = None,
     ) -> SecurityFacts:
         """
-        原生读取单只证券目录名称、分类与停牌位，按需附带单股财务股本及独立采集依据。
+        原生读取单只证券目录名称、品种分类、当日回转属性与停牌位，按需附带普通 A 股财务股本及独立采集依据。
 
-        :param security: 目标沪深普通 A 股身份。
+        :param security: 目标沪深标的范围证券或参考指数身份。
         :param deadline: 本次读取的绝对截止时点。
-        :param financial: 为真时读取流通股本与总股本（股）。
+        :param financial: 为真时对普通 A 股读取流通股本与总股本（股）；场内 ETF 跳过财报查询。
         :param stop: 可选协作停止信号。
         :return: 辅助事实对象，未知字段保持 None。
         :raises Rejected: 超时、证券缺失或上游失败时抛出。
@@ -712,16 +915,44 @@ class EltdxMarketCapability(MarketCapability):
 
         def collect(budget: Budget) -> SecurityFacts:
             day = self.clock.now().astimezone(BEIJING).date()
-            name, ordinary = self._security_info(security, day, budget)
+            try:
+                info = self._security_info(security, day, budget)
+            except _DirectoryInvalid as exc:
+                raise Rejected(exc.problem) from None
             if index_mode:
-                return SecurityFacts(replace(security, name=name), self._stamp(), False, False, None)
+                return SecurityFacts(
+                    replace(security, name=info.name),
+                    self._stamp(),
+                    False,
+                    False,
+                    None,
+                    exchange_traded_etf=False,
+                    t_plus_zero=None,
+                )
             rows = budget.read(lambda: self._client.quotes.legacy([code]))
             raw = _one(rows, security) if rows else None
             bits = getattr(raw, "trading_status_raw", None)
             evidence = self._stamp(getattr(raw, "source_time", None))
-            st = name.upper().startswith(("ST", "*ST", "SST", "S*ST")) if name else None
-            result = SecurityFacts(replace(security, name=name), evidence, ordinary, st, _is_suspended(bits))
-            if financial:
+            ident = Security(security.market, security.code)
+            if info.exchange_traded_etf is True:
+                st: bool | None = False
+                t_plus_zero = self._read_t_plus_zero((ident,), budget).get(ident)
+            elif info.ordinary_a_share is True:
+                st = info.name.upper().startswith(("ST", "*ST", "SST", "S*ST")) if info.name else None
+                t_plus_zero = False
+            else:
+                st = None
+                t_plus_zero = None
+            result = SecurityFacts(
+                replace(security, name=info.name),
+                evidence,
+                info.ordinary_a_share,
+                st,
+                _is_suspended(bits),
+                exchange_traded_etf=info.exchange_traded_etf,
+                t_plus_zero=t_plus_zero,
+            )
+            if financial and not is_etf_security(security):
                 page = budget.read(lambda: self._client.corporate.finance_batch([code]))
                 finance = _one(page.records, security)
                 result = replace(
@@ -743,7 +974,7 @@ class EltdxMarketCapability(MarketCapability):
         stop: StopSignal | None = None,
     ) -> dict[Security, SecurityFacts | Problem]:
         """
-        按每批最多 80 股读取股本财务事实，并按需附带证券目录名称；不触发停牌位请求。
+        按每批最多 80 只证券批量读取名称、品种身份、当日回转属性、行业或普通 A 股股本事实；不触发停牌位请求。
 
         :param securities: 目标证券元组。
         :param deadline: 本次读取的绝对截止时点。
@@ -757,18 +988,30 @@ class EltdxMarketCapability(MarketCapability):
             market_symbol(security)
         if not securities:
             return {}
-        financial = bool(set(fields) & _FINANCE_FIELDS)
-        need_name = "name" in fields
-        need_industry = "industry" in fields
+        field_set = set(fields)
+        financial = bool(field_set & _FINANCE_FIELDS)
+        need_directory = bool(field_set & _DIRECTORY_INFO_FIELDS)
+        need_t0 = "t_plus_zero" in field_set
+        need_industry = "industry" in field_set
 
         def collect(budget: Budget) -> dict[Security, SecurityFacts | Problem]:
             day = self.clock.now().astimezone(BEIJING).date()
             result: dict[Security, SecurityFacts | Problem] = {}
             if financial:
-                stock_securities = tuple(sec for sec in securities if not is_index(sec))
+                stock_securities = tuple(sec for sec in securities if is_ordinary_stock(sec))
                 for security in securities:
                     if is_index(security):
-                        result[security] = SecurityFacts(security, self._stamp(), False, False, None)
+                        result[security] = SecurityFacts(
+                            security,
+                            self._stamp(),
+                            False,
+                            False,
+                            None,
+                            exchange_traded_etf=False,
+                            t_plus_zero=None,
+                        )
+                    elif not is_ordinary_stock(security):
+                        result[security] = SecurityFacts(security, self._stamp(), None, None, None)
                 for offset in range(0, len(stock_securities), 80):
                     batch = stock_securities[offset : offset + 80]
                     codes = [symbol(security) for security in batch]
@@ -795,20 +1038,62 @@ class EltdxMarketCapability(MarketCapability):
                         )
             else:
                 for security in securities:
-                    result[security] = SecurityFacts(security, self._stamp(), None, None, None)
-            if need_name:
+                    if is_index(security):
+                        result[security] = SecurityFacts(
+                            security,
+                            self._stamp(),
+                            False,
+                            False,
+                            None,
+                            exchange_traded_etf=False,
+                            t_plus_zero=None,
+                        )
+                    else:
+                        result[security] = SecurityFacts(security, self._stamp(), None, None, None)
+            if need_directory:
                 for security, entry in list(result.items()):
-                    if isinstance(entry, SecurityFacts):
-                        name, ordinary = self._security_info(security, day, budget)
+                    if not isinstance(entry, SecurityFacts):
+                        continue
+                    try:
+                        info = self._security_info(security, day, budget)
+                    except _DirectoryInvalid as exc:
+                        result[security] = exc.problem
+                        continue
+                    if is_index(security):
                         result[security] = replace(
                             entry,
                             stamp=self._stamp(),
-                            security=replace(security, name=name),
-                            ordinary_a_share=ordinary,
+                            security=replace(security, name=info.name),
+                            ordinary_a_share=False,
+                            exchange_traded_etf=False,
+                            st=False,
+                            t_plus_zero=None,
                         )
+                    else:
+                        result[security] = replace(
+                            entry,
+                            stamp=self._stamp(),
+                            security=replace(security, name=info.name),
+                            ordinary_a_share=info.ordinary_a_share,
+                            exchange_traded_etf=info.exchange_traded_etf,
+                            st=False if info.exchange_traded_etf is True else entry.st,
+                            t_plus_zero=False if info.ordinary_a_share is True else None,
+                        )
+                if need_t0:
+                    etf_targets = tuple(
+                        sec
+                        for sec, entry in result.items()
+                        if isinstance(entry, SecurityFacts) and entry.exchange_traded_etf is True
+                    )
+                    if etf_targets:
+                        t0_map = self._read_t_plus_zero(etf_targets, budget)
+                        for sec in etf_targets:
+                            entry = result[sec]
+                            if isinstance(entry, SecurityFacts):
+                                result[sec] = replace(entry, stamp=self._stamp(), t_plus_zero=t0_map.get(sec))
             if need_industry:
                 for security, entry in list(result.items()):
-                    if not isinstance(entry, SecurityFacts) or is_index(security):
+                    if not isinstance(entry, SecurityFacts) or not is_ordinary_stock(security):
                         continue
                     response = budget.read(lambda code=security.code: self._client.f10.stock_industry_rank(code))
                     if not response.ok:
@@ -816,13 +1101,12 @@ class EltdxMarketCapability(MarketCapability):
                     row = next((row for table in response.tables for row in table.rows if row.get("hy_name")), None)
                     if row is None:
                         continue
-                    else:
-                        evidence = self._stamp()
-                        result[security] = replace(
-                            entry,
-                            stamp=evidence,
-                            industry=str(row["hy_name"]).strip() or None,
-                        )
+                    evidence = self._stamp()
+                    result[security] = replace(
+                        entry,
+                        stamp=evidence,
+                        industry=str(row["hy_name"]).strip() or None,
+                    )
             return result
 
         return self._slot.run(deadline, collect, stop=stop)

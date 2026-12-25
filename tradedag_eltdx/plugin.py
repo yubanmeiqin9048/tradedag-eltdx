@@ -8,7 +8,7 @@ from app.plugin_api import (
     PluginContext,
 )
 
-from .reader import EltdxMarketCapability
+from .reader import EltdxMarketCapability, MacQuoteReader, native_mac_reader
 from .sources import EltdxSourcesCapability, native_board_reader
 from .transport import RequestSlot, load_eltdx_errors, native_client
 
@@ -35,9 +35,11 @@ class EltdxPlugin(Plugin):
         context: PluginContext,
         *,
         client: Any = None,
+        mac_reader: MacQuoteReader | None = None,
     ) -> None:
         super().__init__(config, context)
         self._injected_client = client
+        self._injected_mac_reader = mac_reader
         self._client: Any = None
         self._slot: RequestSlot | None = None
         self._market: EltdxMarketCapability | None = None
@@ -103,7 +105,15 @@ class EltdxPlugin(Plugin):
         errors = load_eltdx_errors(required=self._injected_client is None)
         clock = self.context.clock
         self._slot = RequestSlot(clock, errors=errors)
-        self._market = EltdxMarketCapability(clock, client=client, source=PLUGIN_ID, errors=errors, slot=self._slot)
+        mac_reader = native_mac_reader() if self._injected_mac_reader is None else self._injected_mac_reader
+        self._market = EltdxMarketCapability(
+            clock,
+            client=client,
+            source=PLUGIN_ID,
+            errors=errors,
+            slot=self._slot,
+            mac_reader=mac_reader,
+        )
         board_codes = str(self.config.get("board_codes", ""))
         boards = tuple(board_codes.split(",")) if board_codes else ()
         self._sources = EltdxSourcesCapability(

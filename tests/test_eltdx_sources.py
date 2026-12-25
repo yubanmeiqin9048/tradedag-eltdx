@@ -21,15 +21,17 @@ def _start(client: Mock, board_codes: str = "") -> tuple[Any, SourcesCapability]
 
 def test_all_market_returns_both_exchanges_and_only_supported_a_shares() -> None:
     client = Mock()
-    client.codes.count.side_effect = [3, 2]
+    client.codes.count.side_effect = [4, 3]
     client.codes.list.side_effect = [
         [Row(exchange="sh", code="688001", category="a_share", name=" 科创样本 ")],
         [
             Row(exchange="sh", code="510300", category="etf", name="ETF"),
+            Row(exchange="sh", code="551000", category="a_share", name="错标ETF"),
             Row(exchange="sh", code="000001", category="index", name="上证指数"),
         ],
         [
             Row(exchange="sz", code="300001", category="a_share", name="创业样本"),
+            Row(exchange="sz", code="159915", category="etf", name="创业板ETF"),
             Row(exchange="sz", code="000001", category="a_share", name="   "),
         ],
     ]
@@ -48,6 +50,58 @@ def test_all_market_returns_both_exchanges_and_only_supported_a_shares() -> None
             call("sh", start=1, limit=1600),
             call("sz", start=0, limit=1600),
         ]
+    finally:
+        plugin.close()
+
+
+def test_all_etfs_filters_by_directory_category_and_in_scope_etf_rules() -> None:
+    client = Mock()
+    client.codes.count.side_effect = [10, 6]
+    client.codes.list.side_effect = [
+        [
+            Row(exchange="sh", code="510300", category="etf", name=" 沪深300ETF "),
+            Row(exchange="sh", code="551000", category="etf", name="551样本ETF"),
+            Row(exchange="sh", code="588000", category="etf", name="科创50ETF"),
+            Row(exchange="sh", code="510301", category="etf", name="一级申赎1"),
+            Row(exchange="sh", code="510302", category="etf", name="一级申赎2"),
+            Row(exchange="sh", code="510303", category="etf", name="一级认购3"),
+            Row(exchange="sh", code="510304", category="etf", name="一级认购4"),
+            Row(exchange="sh", code="501000", category="etf", name="LOF"),
+            Row(exchange="sh", code="600000", category="a_share", name="浦发银行"),
+            Row(exchange="sh", code="159915", category="etf", name="错市深ETF"),
+        ],
+        [
+            Row(exchange="sz", code="158000", category="etf", name="深158ETF"),
+            Row(exchange="sz", code="159915", category="etf", name="   "),
+            Row(exchange="sz", code="160119", category="etf", name="深LOF"),
+            Row(exchange="sz", code="180101", category="etf", name="公募REIT"),
+            Row(exchange="sz", code="000001", category="a_share", name="平安银行"),
+            Row(exchange="sz", code="510300", category="etf", name="错市沪ETF"),
+        ],
+    ]
+    plugin, reader = _start(client)
+    try:
+        assert reader.strategies() == (
+            SourceStrategy("all_a_shares", "全市场（沪深普通 A 股）"),
+            SourceStrategy("all_etfs", "全市场（沪深场内 ETF）"),
+        )
+        result = reader.read("all_etfs", START.date(), END)
+        assert result.status == "complete"
+        assert result.members == (
+            Security("SH", "510300"),
+            Security("SH", "551000"),
+            Security("SH", "588000"),
+            Security("SZ", "158000"),
+            Security("SZ", "159915"),
+        )
+        assert [member.name for member in result.members] == [
+            "沪深300ETF",
+            "551样本ETF",
+            "科创50ETF",
+            "深158ETF",
+            None,
+        ]
+        assert result.received_at == START and result.replace
     finally:
         plugin.close()
 
@@ -99,15 +153,32 @@ def test_board_pages_use_declared_total_and_preserve_security_identity(
     monkeypatch.setattr(mac, "MacConnection", upstream)
     packets = iter(
         [
-            _board_packet(4, [(0, "000001", "深市样本"), (1, "000001", "上证指数")]),
-            _board_packet(4, [] if missing_page else [(1, "600001", "沪市样本"), (2, "920001", "北交所样本")]),
+            _board_packet(
+                7,
+                [
+                    (0, "000001", "深市样本"),
+                    (1, "000001", "上证指数"),
+                    (1, "510300", "沪深300ETF"),
+                    (1, "510301", "一级申赎"),
+                ],
+            ),
+            _board_packet(
+                7,
+                []
+                if missing_page
+                else [
+                    (1, "600001", "沪市样本"),
+                    (0, "159915", "创业板ETF"),
+                    (2, "920001", "北交所样本"),
+                ],
+            ),
         ]
     )
     connection.execute.side_effect = lambda cmd: cmd.parse_response(next(packets))
     client = Mock()
     plugin, reader = _start(client, "880472,880515")
     try:
-        assert reader.strategies()[1:] == (
+        assert reader.strategies()[2:] == (
             SourceStrategy("board:880472", "通达信板块 880472"),
             SourceStrategy("board:880515", "通达信板块 880515"),
         )
@@ -117,8 +188,13 @@ def test_board_pages_use_declared_total_and_preserve_security_identity(
             assert result.status == "failed" and result.members == ()
         else:
             assert result.status == "complete"
-            assert result.members == (Security("SZ", "000001"), Security("SH", "600001"))
-            assert [member.name for member in result.members] == ["深市样本", "沪市样本"]
+            assert result.members == (
+                Security("SZ", "000001"),
+                Security("SH", "510300"),
+                Security("SH", "600001"),
+                Security("SZ", "159915"),
+            )
+            assert [member.name for member in result.members] == ["深市样本", "沪深300ETF", "沪市样本", "创业板ETF"]
         client.codes.list.assert_not_called()
         assert connection.execute.call_count == 2
     finally:

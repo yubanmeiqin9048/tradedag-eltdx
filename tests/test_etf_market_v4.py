@@ -1,0 +1,773 @@
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from struct import pack, unpack_from
+from types import SimpleNamespace as Row
+from typing import Any
+from unittest.mock import DEFAULT, MagicMock, Mock
+
+import pytest
+from app.plugin_api import InputSpec, Problem, Quote, Rejected, Security, SecurityFacts
+from eltdx.models import TradePage, TradeTick
+from helpers import BEIJING, END, START, STOCK, Clock, open_capability, record, sdk
+
+SH_ETF = Security("SH", "510300")
+SH_551_ETF = Security("SH", "551000")
+SZ_158_ETF = Security("SZ", "158000")
+SZ_159_ETF = Security("SZ", "159915")
+SH_STOCK = Security("SH", "600000")
+HS300 = Security("SH", "000300")
+
+
+def _etf_dir_row(sec: Security, *, name: str = "场内ETF", multiple: int = 100, decimal: int = 3) -> Row:
+    return Row(
+        exchange=sec.market.lower(),
+        market_id=int(sec.market == "SH"),
+        code=sec.code,
+        name=name,
+        category="etf",
+        multiple=multiple,
+        decimal=decimal,
+    )
+
+
+def _etf_snapshot(sec: Security, *, last: float = 1.234, prev: float = 1.200, opening: float = 1.210) -> Row:
+    return Row(
+        exchange=sec.market.lower(),
+        market_id=int(sec.market == "SH"),
+        code=sec.code,
+        last_price=last,
+        pre_close_price=prev,
+        open_price=opening,
+        high_price=1.250,
+        low_price=1.195,
+        total_hand=200,
+        amount=24680.0,
+    )
+
+
+def test_quote_many_preloads_directory_before_snapshots_on_cold_start_for_etfs() -> None:
+    events: list[str] = []
+    client = sdk()
+
+    def codes_list(market: str, start: int = 0, limit: int = 1600) -> list[Row]:
+        events.append(f"codes:{market}:{start}")
+        if start:
+            return []
+        if market == "sh":
+            return [_etf_dir_row(SH_551_ETF, name="沪551ETF")]
+        return [record(name="普通股", category="a_share", multiple=100, decimal=2)]
+
+    def snapshots(codes: list[str], **_kwargs: Any) -> list[Row]:
+        events.append(f"snapshots:{','.join(codes)}")
+        return [_etf_snapshot(SH_551_ETF, last=1.234, prev=1.200, opening=1.210)]
+
+    client.codes.list.side_effect = codes_list
+    client.quotes.get_snapshots.side_effect = snapshots
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        result = cap.quote_many((SH_551_ETF,), END, fields=("last",))
+        quote = result[SH_551_ETF]
+        assert isinstance(quote, Quote)
+        assert quote.last == Decimal("1.234")
+        assert events[:2] == ["codes:sh:0", "codes:sh:1"]
+        assert events[2] == "snapshots:sh551000"
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize("etf", [SH_ETF, SH_551_ETF, SZ_158_ETF, SZ_159_ETF])
+def test_single_quote_and_history_preserve_three_decimal_etf_prices(etf: Security) -> None:
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        [] if start else [_etf_dir_row(etf, name="样本ETF")]
+    )
+    client.quotes.get_snapshots.return_value = [_etf_snapshot(etf, last=1.234, prev=1.200, opening=1.210)]
+    client.quotes.get_depth.return_value = Row(
+        records=[
+            Row(
+                exchange=etf.market.lower(),
+                code=etf.code,
+                buy_levels=[Row(price=1.233, volume=10)],
+                sell_levels=[Row(price=1.235, volume=20)],
+            )
+        ]
+    )
+    clock = Clock(datetime(2026, 11, 20, 15, 30, tzinfo=BEIJING))
+    client.bars.get.return_value = Row(
+        exchange=etf.market.lower(),
+        code=etf.code,
+        bars=[
+            Row(
+                time=datetime(2026, 11, 19, 9, 30, tzinfo=BEIJING),
+                open=1.201,
+                high=1.245,
+                low=1.198,
+                close=1.234,
+                volume_lots=15,
+                amount=1851.0,
+            )
+        ],
+    )
+    plugin, cap = open_capability(clock, client)
+    try:
+        quote = cap.quote(etf, clock.now() + timedelta(minutes=1))
+        assert quote.security == etf and quote.security.name == "样本ETF"
+        assert (quote.last, quote.open, quote.previous_close) == (Decimal("1.234"), Decimal("1.21"), Decimal("1.2"))
+        assert quote.volume_shares == Decimal(20000)
+        assert quote.bids[0].price == Decimal("1.233") and quote.bids[0].shares == Decimal(1000)
+        assert quote.asks[0].price == Decimal("1.235") and quote.asks[0].shares == Decimal(2000)
+        assert quote.problems == ()
+
+        history = cap.history(etf, InputSpec("day", "none", False, 1), clock.now(), clock.now() + timedelta(minutes=1))
+        assert history.security == etf and len(history.bars) == 1
+        assert (history.bars[0].open, history.bars[0].close, history.bars[0].volume_shares) == (
+            Decimal("1.201"),
+            Decimal("1.234"),
+            Decimal(1500),
+        )
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize(
+    ("multiple", "decimal"),
+    [
+        (10, 3),
+        (100, 2),
+    ],
+)
+def test_invalid_directory_multiple_or_decimal_rejected_for_etf(multiple: int, decimal: int) -> None:
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else (
+            [
+                _etf_dir_row(SH_551_ETF, multiple=multiple, decimal=decimal),
+                _etf_dir_row(SH_ETF, multiple=100, decimal=3),
+            ]
+            if market == "sh"
+            else DEFAULT
+        )
+    )
+    client.quotes.get_snapshots.return_value = [_etf_snapshot(SH_551_ETF), _etf_snapshot(SH_ETF)]
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        with pytest.raises(Rejected) as single_err:
+            cap.quote(SH_551_ETF, END)
+        assert single_err.value.problem.code == "read_failed"
+        assert single_err.value.problem.subject == SH_551_ETF
+
+        batch = cap.quote_many((SH_551_ETF, SH_ETF), END, fields=("last",))
+        bad_entry = batch[SH_551_ETF]
+        assert isinstance(bad_entry, Problem) and bad_entry.code == "read_failed" and bad_entry.subject == SH_551_ETF
+        ok_entry = batch[SH_ETF]
+        assert isinstance(ok_entry, Quote) and ok_entry.last == Decimal("1.234")
+    finally:
+        plugin.close()
+
+
+def test_invalid_directory_decimal_rejected_for_ordinary_stock() -> None:
+    client = sdk()
+    client.codes.list.return_value = [record(name="普通股", category="a_share", multiple=100, decimal=3)]
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        with pytest.raises(Rejected) as single_err:
+            cap.quote(STOCK, END)
+        assert single_err.value.problem.code == "read_failed"
+        assert single_err.value.problem.subject == STOCK
+    finally:
+        plugin.close()
+
+
+def _raw_trade_tick(minutes: int, *, price_acc_raw: int, lots: int = 83, kind: str = "opening_match") -> TradeTick:
+    return TradeTick(
+        0,
+        0,
+        minutes,
+        f"{minutes // 60:02d}:{minutes % 60:02d}",
+        None,
+        price_acc_raw / 100.0,
+        price_acc_raw * 10,
+        lots,
+        1,
+        0,
+        "",
+        price_acc_raw,
+        price_acc_raw,
+        event_kind=kind,
+    )
+
+
+@pytest.mark.parametrize(
+    ("security", "expected_price"),
+    [
+        (SH_ETF, Decimal("1.234")),
+        (SH_551_ETF, Decimal("1.234")),
+        (SZ_159_ETF, Decimal("1.234")),
+        (SH_STOCK, Decimal("12.34")),
+    ],
+)
+def test_auction_and_quote_many_scale_0fc5_price_acc_raw_by_security_tick(
+    security: Security, expected_price: Decimal
+) -> None:
+    client = sdk()
+    day = START.date()
+    is_etf = security != SH_STOCK
+    dir_row = (
+        _etf_dir_row(security, name="样本ETF")
+        if is_etf
+        else Row(
+            exchange="sh", market_id=1, code="600000", name="浦发银行", category="a_share", multiple=100, decimal=2
+        )
+    )
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: [] if start else [dir_row]
+    tick = _raw_trade_tick(565, price_acc_raw=1234, lots=83, kind="opening_match")
+    client.trades.today.return_value = TradePage(
+        security.market.lower(), int(security.market == "SH"), security.code, 0, 1800, (tick,)
+    )
+    client.quotes.get_snapshots.return_value = [
+        Row(
+            exchange=security.market.lower(),
+            market_id=int(security.market == "SH"),
+            code=security.code,
+            last_price=float(expected_price),
+            pre_close_price=float(expected_price),
+            open_price=float(expected_price),
+            open_amount_yuan=10242.2,
+        )
+    ]
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        auction = cap.auction(security, day, "open", END)
+        assert auction.problem is None
+        assert auction.price == expected_price
+        assert auction.shares == 8300
+
+        quote = cap.quote_many((security,), END, fields=("auction_price", "auction_amount"))[security]
+        assert isinstance(quote, Quote)
+        assert quote.open == expected_price
+        assert quote.auction_price == expected_price
+        assert quote.auction_amount == Decimal("10242.2")
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize(
+    ("security", "raw_price", "expected"),
+    [
+        (SH_ETF, 1.234, Decimal("1.234")),
+        (SH_ETF, 1.2345, None),
+        (SH_STOCK, 12.34, Decimal("12.34")),
+        (SH_STOCK, 12.345, None),
+    ],
+)
+def test_auction_mock_tick_without_price_acc_raw_validates_against_price_tick(
+    security: Security, raw_price: float, expected: Decimal | None
+) -> None:
+    client = sdk()
+    day = START.date()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: []
+    tick = Row(time_minutes=565, trade_datetime=None, price=raw_price, volume=10)
+    client.trades.today.return_value = Row(
+        exchange=security.market.lower(),
+        code=security.code,
+        ticks=(tick,),
+        opening_matches=(tick,),
+        actual_trades=(tick,),
+        trading_date=day,
+        start=0,
+        count=1,
+        request_count=1800,
+    )
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        result = cap.auction(security, day, "open", END)
+        assert result.price == expected
+        assert (result.problem is None) == (expected is not None)
+    finally:
+        plugin.close()
+
+
+def test_auction_rejects_etf_with_invalid_directory_multiple_or_decimal() -> None:
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        [] if start else [_etf_dir_row(SH_551_ETF, multiple=10, decimal=3)]
+    )
+    tick = _raw_trade_tick(565, price_acc_raw=1234, lots=83, kind="opening_match")
+    client.trades.today.return_value = TradePage("sh", 1, "551000", 0, 1800, (tick,))
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        with pytest.raises(Rejected) as err:
+            cap.auction(SH_551_ETF, START.date(), "open", END)
+        assert err.value.problem.code == "read_failed"
+        assert err.value.problem.subject == SH_551_ETF
+    finally:
+        plugin.close()
+
+
+def _mac_quotes_packet(
+    rows: list[tuple[int, str, str, int | None, float | None]],
+    *,
+    include_flags: bool = False,
+    include_iopv: bool = False,
+) -> bytes:
+    from eltdx.mac import FieldBit
+
+    bitmap = bytearray(20)
+    if include_flags:
+        bitmap[FieldBit.STOCK_TAG_FLAGS // 8] |= 1 << (FieldBit.STOCK_TAG_FLAGS % 8)
+    if include_iopv:
+        bitmap[FieldBit.IOPV // 8] |= 1 << (FieldBit.IOPV % 8)
+    parts = [bytes(bitmap), pack("<IH", len(rows), len(rows))]
+    for market_id, code, name, flags, iopv in rows:
+        parts.append(pack("<H22s44s", market_id, code.encode("ascii"), name.encode("gbk")))
+        if include_flags:
+            parts.append(pack("<I", flags or 0))
+        if include_iopv:
+            parts.append(pack("<f", 0.0 if iopv is None else iopv))
+    return b"".join(parts)
+
+
+def test_facts_populates_identity_st_and_t_plus_zero_from_directory_and_mac_wire(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eltdx import mac
+
+    sh_t0 = Security("SH", "513100")
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else (
+            [
+                _etf_dir_row(sh_t0, name="纳指ETF"),
+                Row(exchange="sh", code="000300", name="沪深300", category="index"),
+            ]
+            if market == "sh"
+            else [
+                record(name="平安银行", category="a_share", multiple=100, decimal=2),
+                _etf_dir_row(SZ_159_ETF, name="创业板ETF"),
+            ]
+        )
+    )
+    client.quotes.legacy.side_effect = lambda codes: [
+        Row(exchange=codes[0][:2], code=codes[0][2:], trading_status_raw=0)
+    ]
+
+    executed_requests: list[bytes] = []
+    packets = iter(
+        [
+            _mac_quotes_packet([(1, "513100", "纳指ETF", 0x80000, None)], include_flags=True),
+            _mac_quotes_packet([(0, "159915", "创业板ETF", 0x0, None)], include_flags=True),
+        ]
+    )
+
+    upstream = MagicMock()
+    connection = upstream.return_value.__enter__.return_value = Mock()
+
+    def execute_mac(command: Any) -> Any:
+        executed_requests.append(command.build_request())
+        return command.parse_response(next(packets))
+
+    connection.execute.side_effect = execute_mac
+    monkeypatch.setattr(mac, "MacConnection", upstream)
+
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        stock_facts = cap.facts(STOCK, END)
+        assert (
+            stock_facts.ordinary_a_share,
+            stock_facts.exchange_traded_etf,
+            stock_facts.st,
+            stock_facts.t_plus_zero,
+        ) == (True, False, False, False)
+        assert len(executed_requests) == 0
+
+        idx_facts = cap.facts(HS300, END)
+        assert (
+            idx_facts.ordinary_a_share,
+            idx_facts.exchange_traded_etf,
+            idx_facts.st,
+            idx_facts.t_plus_zero,
+        ) == (False, False, False, None)
+        assert len(executed_requests) == 0
+
+        t0_facts = cap.facts(sh_t0, END, financial=True)
+        assert (
+            t0_facts.security.name,
+            t0_facts.ordinary_a_share,
+            t0_facts.exchange_traded_etf,
+            t0_facts.st,
+            t0_facts.suspended,
+            t0_facts.t_plus_zero,
+            t0_facts.circulating_shares,
+            t0_facts.total_shares,
+            t0_facts.finance_stamp,
+        ) == ("纳指ETF", False, True, False, False, True, None, None, None)
+        client.corporate.finance_batch.assert_not_called()
+
+        t1_facts = cap.facts(SZ_159_ETF, END)
+        assert (
+            t1_facts.ordinary_a_share,
+            t1_facts.exchange_traded_etf,
+            t1_facts.st,
+            t1_facts.t_plus_zero,
+        ) == (False, True, False, False)
+        assert len(executed_requests) == 2
+
+        connection.execute.side_effect = OSError("mac down")
+        fallback_facts = cap.facts(sh_t0, END)
+        assert (
+            fallback_facts.ordinary_a_share,
+            fallback_facts.exchange_traded_etf,
+            fallback_facts.st,
+            fallback_facts.t_plus_zero,
+        ) == (False, True, False, None)
+    finally:
+        plugin.close()
+
+
+def test_facts_distinguishes_unsupported_and_unknown_directory_categories() -> None:
+    client = sdk()
+    mac_reader = Mock(return_value={})
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else (
+            [
+                Row(
+                    exchange="sh",
+                    code="510300",
+                    name="错配债券",
+                    category="bond",
+                    multiple=100,
+                    decimal=3,
+                ),
+                Row(
+                    exchange="sh",
+                    code="551000",
+                    name="未知分类",
+                    category="unknown",
+                    multiple=100,
+                    decimal=3,
+                ),
+            ]
+            if market == "sh"
+            else []
+        )
+    )
+    client.quotes.legacy.side_effect = lambda codes: [
+        Row(exchange=codes[0][:2], code=codes[0][2:], trading_status_raw=0)
+    ]
+    plugin, cap = open_capability(Clock(), client, mac_reader=mac_reader)
+    try:
+        unsupported = cap.facts(SH_ETF, END)
+        assert (
+            unsupported.ordinary_a_share,
+            unsupported.exchange_traded_etf,
+            unsupported.t_plus_zero,
+        ) == (False, False, None)
+
+        unknown = cap.facts(SH_551_ETF, END)
+        assert (
+            unknown.ordinary_a_share,
+            unknown.exchange_traded_etf,
+            unknown.st,
+            unknown.t_plus_zero,
+        ) == (None, None, None, None)
+
+        absent = cap.facts(SZ_159_ETF, END)
+        assert (
+            absent.ordinary_a_share,
+            absent.exchange_traded_etf,
+            absent.st,
+            absent.t_plus_zero,
+        ) == (None, None, None, None)
+
+        mac_reader.assert_not_called()
+    finally:
+        plugin.close()
+
+
+def test_facts_many_skips_finance_and_industry_for_etfs_and_batches_mac_t0() -> None:
+    client = sdk()
+    listed = date(1991, 4, 3)
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else (
+            [
+                _etf_dir_row(SH_ETF, name="沪深300ETF"),
+                Row(exchange="sh", code="000300", name="沪深300", category="index"),
+            ]
+            if market == "sh"
+            else [
+                record(name="平安银行", category="a_share", multiple=100, decimal=2),
+                _etf_dir_row(SZ_159_ETF, name="创业板ETF"),
+            ]
+        )
+    )
+    client.corporate.finance_batch.return_value = Row(
+        records=[record(circulating_shares=120000, total_shares=200000, ipo_date=listed)]
+    )
+    client.f10.stock_industry_rank.side_effect = lambda code: (
+        Row(ok=True, tables=[Row(rows=[{"hy_name": "银行"}])]) if code == "000001" else Row(ok=False, tables=[])
+    )
+    mac_calls: list[tuple[tuple[Security, ...], tuple[str, ...]]] = []
+
+    def fake_mac(secs: tuple[Security, ...], fields: tuple[str, ...], _budget: Any) -> dict[Security, dict[str, Any]]:
+        mac_calls.append((secs, fields))
+        return {
+            SH_ETF: {"stock_tag_flags": 0x80000},
+            SZ_159_ETF: {"stock_tag_flags": 0},
+        }
+
+    plugin, cap = open_capability(Clock(), client, mac_reader=fake_mac)
+    try:
+        facts = cap.facts_many(
+            (STOCK, SH_ETF, SZ_159_ETF, HS300),
+            END,
+            fields=("name", "exchange_traded_etf", "t_plus_zero", "circulating_shares", "listing_date", "industry"),
+        )
+        stock_entry = facts[STOCK]
+        assert isinstance(stock_entry, SecurityFacts)
+        assert (
+            stock_entry.security.name,
+            stock_entry.ordinary_a_share,
+            stock_entry.exchange_traded_etf,
+            stock_entry.t_plus_zero,
+            stock_entry.circulating_shares,
+            stock_entry.listing_date,
+            stock_entry.industry,
+        ) == ("平安银行", True, False, False, Decimal(120000), listed, "银行")
+
+        sh_entry = facts[SH_ETF]
+        assert isinstance(sh_entry, SecurityFacts)
+        assert (
+            sh_entry.security.name,
+            sh_entry.ordinary_a_share,
+            sh_entry.exchange_traded_etf,
+            sh_entry.st,
+            sh_entry.t_plus_zero,
+            sh_entry.circulating_shares,
+            sh_entry.listing_date,
+            sh_entry.industry,
+        ) == ("沪深300ETF", False, True, False, True, None, None, None)
+
+        sz_entry = facts[SZ_159_ETF]
+        assert isinstance(sz_entry, SecurityFacts)
+        assert (
+            sz_entry.security.name,
+            sz_entry.ordinary_a_share,
+            sz_entry.exchange_traded_etf,
+            sz_entry.st,
+            sz_entry.t_plus_zero,
+            sz_entry.circulating_shares,
+            sz_entry.industry,
+        ) == ("创业板ETF", False, True, False, False, None, None)
+
+        idx_entry = facts[HS300]
+        assert isinstance(idx_entry, SecurityFacts)
+        assert (
+            idx_entry.security.name,
+            idx_entry.ordinary_a_share,
+            idx_entry.exchange_traded_etf,
+            idx_entry.t_plus_zero,
+            idx_entry.circulating_shares,
+            idx_entry.industry,
+        ) == ("沪深300", False, False, None, None, None)
+
+        client.corporate.finance_batch.assert_called_once_with(["sz000001"], on_missing="skip")
+        client.f10.stock_industry_rank.assert_called_once_with("000001")
+        assert mac_calls == [((SH_ETF, SZ_159_ETF), ("t_plus_zero",))]
+    finally:
+        plugin.close()
+
+
+def test_native_mac_reader_chunks_t_plus_zero_batches_at_80(monkeypatch: pytest.MonkeyPatch) -> None:
+    from eltdx import mac
+
+    etfs = tuple(Security("SZ", f"159{i:03d}") for i in range(1, 83))
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        [] if start or market != "sz" else [_etf_dir_row(sec, name=f"ETF{sec.code}") for sec in etfs]
+    )
+
+    chunk_sizes: list[int] = []
+    upstream = MagicMock()
+    connection = upstream.return_value.__enter__.return_value = Mock()
+
+    def execute_mac(command: Any) -> Any:
+        req = command.build_request()
+        count = unpack_from("<H", req, 32)[0]
+        requested = [
+            (
+                unpack_from("<H", req, 34 + idx * 24)[0],
+                req[36 + idx * 24 : 58 + idx * 24].split(b"\x00", 1)[0].decode("ascii"),
+            )
+            for idx in range(count)
+        ]
+        chunk_sizes.append(count)
+        packet = _mac_quotes_packet(
+            [
+                (market_id, code, f"ETF{code}", 0x80000 if int(code[-1]) % 2 else 0, None)
+                for market_id, code in requested
+            ],
+            include_flags=True,
+        )
+        return command.parse_response(packet)
+
+    connection.execute.side_effect = execute_mac
+    monkeypatch.setattr(mac, "MacConnection", upstream)
+
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        facts = cap.facts_many(etfs, END, fields=("t_plus_zero",))
+        assert chunk_sizes == [80, 2]
+        assert len(facts) == 82
+        first = facts[etfs[0]]
+        second = facts[etfs[1]]
+        assert isinstance(first, SecurityFacts) and first.t_plus_zero is True
+        assert isinstance(second, SecurityFacts) and second.t_plus_zero is False
+    finally:
+        plugin.close()
+
+
+def test_quote_many_reads_iopv_on_demand_via_mac_wire_and_nulls_non_positive_or_non_etf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from eltdx import mac
+
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else (
+            [
+                _etf_dir_row(SH_ETF, name="沪深300ETF"),
+                _etf_dir_row(SH_551_ETF, name="负值样本ETF"),
+                Row(exchange="sh", code="000300", name="沪深300", category="index"),
+            ]
+            if market == "sh"
+            else [
+                record(name="平安银行", category="a_share", multiple=100, decimal=2),
+                _etf_dir_row(SZ_159_ETF, name="货币ETF"),
+            ]
+        )
+    )
+    client.quotes.get_snapshots.return_value = [
+        record(last_price=10.5, pre_close_price=10.0, open_price=10.2),
+        Row(exchange="sh", code="000300", last_price=3900.0, pre_close_price=3850.0, open_price=3860.0),
+        _etf_snapshot(SH_ETF, last=1.234),
+        _etf_snapshot(SZ_159_ETF, last=100.001),
+        _etf_snapshot(SH_551_ETF, last=1.050),
+    ]
+
+    wire_requested: list[list[tuple[int, str]]] = []
+    upstream = MagicMock()
+    connection = upstream.return_value.__enter__.return_value = Mock()
+
+    def execute_mac(command: Any) -> Any:
+        req = command.build_request()
+        count = unpack_from("<H", req, 32)[0]
+        requested = [
+            (
+                unpack_from("<H", req, 34 + idx * 24)[0],
+                req[36 + idx * 24 : 58 + idx * 24].split(b"\x00", 1)[0].decode("ascii"),
+            )
+            for idx in range(count)
+        ]
+        wire_requested.append(requested)
+        packet = _mac_quotes_packet(
+            [
+                (1, "510300", "沪深300ETF", None, 1.2345),
+                (0, "159915", "货币ETF", None, 0.0),
+                (1, "551000", "负值样本ETF", None, -0.5),
+            ],
+            include_iopv=True,
+        )
+        return command.parse_response(packet)
+
+    connection.execute.side_effect = execute_mac
+    monkeypatch.setattr(mac, "MacConnection", upstream)
+
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        without_iopv = cap.quote_many((STOCK, HS300, SH_ETF, SZ_159_ETF, SH_551_ETF), END, fields=("last",))
+        assert wire_requested == []
+        assert all(isinstance(q, Quote) and q.iopv is None for q in without_iopv.values())
+
+        with_iopv = cap.quote_many((STOCK, HS300, SH_ETF, SZ_159_ETF, SH_551_ETF), END, fields=("last", "iopv"))
+        assert wire_requested == [[(1, "510300"), (0, "159915"), (1, "551000")]]
+        sh_q = with_iopv[SH_ETF]
+        sz_q = with_iopv[SZ_159_ETF]
+        neg_q = with_iopv[SH_551_ETF]
+        stock_q = with_iopv[STOCK]
+        idx_q = with_iopv[HS300]
+        assert isinstance(sh_q, Quote) and sh_q.iopv == Decimal("1.2345") and sh_q.problems == ()
+        assert isinstance(sz_q, Quote) and sz_q.iopv is None and sz_q.problems == ()
+        assert isinstance(neg_q, Quote) and neg_q.iopv is None and neg_q.problems == ()
+        assert isinstance(stock_q, Quote) and stock_q.iopv is None and stock_q.problems == ()
+        assert isinstance(idx_q, Quote) and idx_q.iopv is None and idx_q.problems == ()
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize(
+    ("raw_iopv", "expected"),
+    [
+        (float("nan"), None),
+        (float("inf"), None),
+        (float("-inf"), None),
+        (0.0, None),
+        (-1.2, None),
+        (0.00001, None),
+        (Decimal("1.23455"), Decimal("1.2346")),
+    ],
+)
+def test_quote_many_iopv_quantization_and_invalid_values(raw_iopv: Any, expected: Decimal | None) -> None:
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: [] if start else [_etf_dir_row(SH_ETF)]
+    client.quotes.get_snapshots.return_value = [_etf_snapshot(SH_ETF)]
+    mac_reader = Mock(return_value={SH_ETF: {"iopv": raw_iopv}})
+    plugin, cap = open_capability(Clock(), client, mac_reader=mac_reader)
+    try:
+        quote = cap.quote_many((SH_ETF,), END, fields=("last", "iopv"))[SH_ETF]
+        assert isinstance(quote, Quote)
+        assert quote.iopv == expected
+    finally:
+        plugin.close()
+
+
+def test_quote_many_iopv_mac_outage_attaches_field_problem_without_losing_last_price() -> None:
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else (
+            [_etf_dir_row(SH_ETF)]
+            if market == "sh"
+            else [record(name="平安银行", category="a_share", multiple=100, decimal=2)]
+        )
+    )
+    client.quotes.get_snapshots.return_value = [
+        record(last_price=10.5, pre_close_price=10.0, open_price=10.2),
+        _etf_snapshot(SH_ETF, last=1.234),
+    ]
+    mac_reader = Mock(side_effect=OSError("mac timeout"))
+    plugin, cap = open_capability(Clock(), client, mac_reader=mac_reader)
+    try:
+        result = cap.quote_many((STOCK, SH_ETF), END, fields=("last", "iopv"))
+        stock_q = result[STOCK]
+        etf_q = result[SH_ETF]
+        assert isinstance(stock_q, Quote) and stock_q.last == Decimal("10.5") and stock_q.problems == ()
+        assert isinstance(etf_q, Quote) and etf_q.last == Decimal("1.234") and etf_q.iopv is None
+        assert len(etf_q.problems) == 1
+        assert (etf_q.problems[0].code, etf_q.problems[0].field, etf_q.problems[0].subject) == (
+            "read_failed",
+            "iopv",
+            SH_ETF,
+        )
+    finally:
+        plugin.close()
