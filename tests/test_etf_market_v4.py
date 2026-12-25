@@ -8,10 +8,13 @@ from unittest.mock import DEFAULT, MagicMock, Mock
 import pytest
 from app.plugin_api import InputSpec, Problem, Quote, Rejected, Security, SecurityFacts
 from eltdx.models import TradePage, TradeTick
+from eltdx.models.limit import SpecialLimitRecord
 from helpers import BEIJING, END, START, STOCK, Clock, open_capability, record, sdk
 
 SH_ETF = Security("SH", "510300")
 SH_551_ETF = Security("SH", "551000")
+SH_STAR_588_ETF = Security("SH", "588000")
+SH_STAR_589_ETF = Security("SH", "589000")
 SZ_158_ETF = Security("SZ", "158000")
 SZ_159_ETF = Security("SZ", "159915")
 SH_STOCK = Security("SH", "600000")
@@ -769,5 +772,237 @@ def test_quote_many_iopv_mac_outage_attaches_field_problem_without_losing_last_p
             "iopv",
             SH_ETF,
         )
+    finally:
+        plugin.close()
+
+
+def test_etf_quote_prefers_special_limits_table_quantizes_float32_and_caches_per_day() -> None:
+    clock = Clock()
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else (
+            [_etf_dir_row(SH_STAR_588_ETF, name="科创50ETF")]
+            if market == "sh"
+            else [_etf_dir_row(SZ_159_ETF, name="创业板ETF"), _etf_dir_row(SZ_158_ETF, name="双创158ETF")]
+        )
+    )
+    client.limits.scan_special.return_value = [
+        SpecialLimitRecord("sz", 0, 159915, "159915", 2.4000000953674316, 1.600000023841858),
+        SpecialLimitRecord("sz", 0, 158000, "158000", 1.2345000505447388, 0.8224999904632568),
+        SpecialLimitRecord("bj", 2, 920001, "920001", 13.0, 7.0),
+    ]
+    client.quotes.get_snapshots.side_effect = lambda codes, **_kw: [
+        _etf_snapshot(Security("SH" if c.startswith("sh") else "SZ", c[2:]), last=2.050, prev=2.000, opening=2.010)
+        for c in codes
+    ]
+    client.quotes.get_depth.side_effect = lambda codes: Row(
+        records=[Row(exchange=codes[0][:2], code=codes[0][2:], buy_levels=[], sell_levels=[])]
+    )
+    plugin, cap = open_capability(clock, client)
+    try:
+        q1 = cap.quote(SZ_159_ETF, END)
+        assert (q1.upper_limit, q1.lower_limit) == (Decimal("2.400"), Decimal("1.600"))
+        assert q1.problems == ()
+
+        q2 = cap.quote(SZ_158_ETF, END)
+        assert (q2.upper_limit, q2.lower_limit) == (Decimal("1.235"), Decimal("0.822"))
+        assert q2.problems == ()
+        assert client.limits.scan_special.call_count == 1
+
+        batch = cap.quote_many((SZ_159_ETF, SZ_158_ETF), END, fields=("last", "upper_limit", "lower_limit"))
+        b1 = batch[SZ_159_ETF]
+        b2 = batch[SZ_158_ETF]
+        assert isinstance(b1, Quote) and (b1.upper_limit, b1.lower_limit) == (Decimal("2.400"), Decimal("1.600"))
+        assert isinstance(b2, Quote) and (b2.upper_limit, b2.lower_limit) == (Decimal("1.235"), Decimal("0.822"))
+        assert client.limits.scan_special.call_count == 1
+
+        clock.at += timedelta(days=1)
+        client.limits.scan_special.return_value = [
+            SpecialLimitRecord("sz", 0, 159915, "159915", 2.5200000953674316, 1.680000023841858)
+        ]
+        next_day = cap.quote(SZ_159_ETF, clock.at + timedelta(minutes=1))
+        assert (next_day.upper_limit, next_day.lower_limit) == (Decimal("2.520"), Decimal("1.680"))
+        assert client.limits.scan_special.call_count == 2
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize(
+    ("raw_up", "raw_down"),
+    [
+        (0.0, 0.0),
+        (float("nan"), 1.6),
+        (2.4, float("inf")),
+        (-2.4, 1.6),
+        (1.5, 2.5),
+    ],
+)
+def test_etf_special_limit_invalid_prices_yield_none(raw_up: float, raw_down: float) -> None:
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        [] if start else [_etf_dir_row(SZ_159_ETF, name="创业板ETF")]
+    )
+    client.limits.scan_special.return_value = [SpecialLimitRecord("sz", 0, 159915, "159915", raw_up, raw_down)]
+    client.quotes.get_snapshots.return_value = [_etf_snapshot(SZ_159_ETF, last=2.0, prev=2.0, opening=2.0)]
+    client.quotes.get_depth.return_value = Row(
+        records=[Row(exchange="sz", code="159915", buy_levels=[], sell_levels=[])]
+    )
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        quote = cap.quote(SZ_159_ETF, END)
+        assert (quote.upper_limit, quote.lower_limit) == (None, None)
+        assert quote.problems == ()
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize(
+    ("security", "name", "category", "prev", "expected"),
+    [
+        (SH_STAR_588_ETF, "科创50ETF", "etf", 1.000, (Decimal("1.200"), Decimal("0.800"))),
+        (SH_STAR_589_ETF, "科创200ETF", "etf", 1.234, (Decimal("1.481"), Decimal("0.987"))),
+        (SH_ETF, "沪深300ETF", "etf", 1.235, (Decimal("1.359"), Decimal("1.112"))),
+        (SH_551_ETF, "沪551ETF", "etf", 1.234, (Decimal("1.357"), Decimal("1.111"))),
+        (SZ_158_ETF, "深158ETF", "etf", 2.000, (Decimal("2.200"), Decimal("1.800"))),
+        (SZ_159_ETF, "深159ETF", "etf", 0.002, (Decimal("0.003"), Decimal("0.001"))),
+        (SH_ETF, "N首日ETF", "etf", 1.000, (None, None)),
+        (SZ_159_ETF, "C次新ETF", "etf", 1.000, (None, None)),
+        (SH_ETF, "S特殊ETF", "etf", 1.000, (None, None)),
+        (SH_ETF, "退市样本ETF", "etf", 1.000, (None, None)),
+        (SH_ETF, "   ", "etf", 1.000, (None, None)),
+        (SH_ETF, "未知分类ETF", "unknown", 1.000, (None, None)),
+        (SH_ETF, "错配债券", "bond", 1.000, (None, None)),
+        (SH_ETF, "零昨收ETF", "etf", 0.0, (None, None)),
+    ],
+)
+def test_etf_regular_limits_derive_three_decimal_bounds_or_none(
+    security: Security,
+    name: str,
+    category: str,
+    prev: float,
+    expected: tuple[Decimal | None, Decimal | None],
+) -> None:
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else [
+            Row(
+                exchange=security.market.lower(),
+                market_id=int(security.market == "SH"),
+                code=security.code,
+                name=name,
+                category=category,
+                multiple=100,
+                decimal=3,
+            )
+        ]
+    )
+    client.quotes.get_snapshots.return_value = [_etf_snapshot(security, last=1.234, prev=prev, opening=1.200)]
+    client.quotes.get_depth.return_value = Row(
+        records=[Row(exchange=security.market.lower(), code=security.code, buy_levels=[], sell_levels=[])]
+    )
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        quote = cap.quote(security, END)
+        assert (quote.upper_limit, quote.lower_limit) == expected
+        assert quote.problems == ()
+    finally:
+        plugin.close()
+
+
+def test_etf_quote_many_reads_special_limits_only_when_limit_fields_requested() -> None:
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        [] if start else [_etf_dir_row(SH_STAR_588_ETF, name="科创50ETF")]
+    )
+    client.quotes.get_snapshots.return_value = [_etf_snapshot(SH_STAR_588_ETF, last=1.050, prev=1.000, opening=1.010)]
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        plain = cap.quote_many((SH_STAR_588_ETF,), END, fields=("last",))[SH_STAR_588_ETF]
+        assert isinstance(plain, Quote)
+        assert (plain.upper_limit, plain.lower_limit) == (None, None)
+        client.limits.scan_special.assert_not_called()
+
+        with_limits = cap.quote_many((SH_STAR_588_ETF,), END, fields=("last", "upper_limit"))[SH_STAR_588_ETF]
+        assert isinstance(with_limits, Quote)
+        assert (with_limits.upper_limit, with_limits.lower_limit) == (Decimal("1.200"), Decimal("0.800"))
+        assert client.limits.scan_special.call_count == 1
+    finally:
+        plugin.close()
+
+
+def test_etf_special_limits_outage_attaches_field_problems_without_blocking_quote_or_stock_limits() -> None:
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else (
+            [_etf_dir_row(SH_ETF, name="沪深300ETF")]
+            if market == "sh"
+            else [record(name="平安银行", category="a_share", multiple=100, decimal=2)]
+        )
+    )
+    client.limits.scan_special.side_effect = OSError("special limits unavailable")
+    client.quotes.get_snapshots.side_effect = lambda codes, **_kw: [
+        (
+            record(last_price=8.4, pre_close_price=8.0, open_price=8.08)
+            if code == "sz000001"
+            else _etf_snapshot(SH_ETF, last=1.234, prev=1.200, opening=1.210)
+        )
+        for code in codes
+    ]
+    client.quotes.get_depth.return_value = Row(
+        records=[Row(exchange="sh", code="510300", buy_levels=[], sell_levels=[])]
+    )
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        single = cap.quote(SH_ETF, END)
+        assert single.last == Decimal("1.234")
+        assert single.security.name == "沪深300ETF"
+        assert (single.upper_limit, single.lower_limit) == (None, None)
+        assert {(p.code, p.field, p.subject) for p in single.problems} == {
+            ("read_failed", "upper_limit", SH_ETF),
+            ("read_failed", "lower_limit", SH_ETF),
+        }
+
+        batch = cap.quote_many((STOCK, SH_ETF), END, fields=("last", "upper_limit"))
+        stock_q = batch[STOCK]
+        etf_q = batch[SH_ETF]
+        assert isinstance(stock_q, Quote) and (stock_q.upper_limit, stock_q.lower_limit) == (
+            Decimal("8.80"),
+            Decimal("7.20"),
+        )
+        assert stock_q.problems == ()
+        assert isinstance(etf_q, Quote) and etf_q.last == Decimal("1.234")
+        assert (etf_q.upper_limit, etf_q.lower_limit) == (None, None)
+        assert {(p.code, p.field, p.subject) for p in etf_q.problems} == {
+            ("read_failed", "upper_limit", SH_ETF),
+            ("read_failed", "lower_limit", SH_ETF),
+        }
+    finally:
+        plugin.close()
+
+
+def test_etf_special_limits_timeout_raises_timeout_instead_of_swallowing() -> None:
+    clock = Clock()
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        [] if start else [_etf_dir_row(SH_ETF, name="沪深300ETF")]
+    )
+
+    def slow_special() -> list[Any]:
+        clock.at += timedelta(seconds=10)
+        raise OSError("timed out")
+
+    client.limits.scan_special.side_effect = slow_special
+    plugin, cap = open_capability(clock, client)
+    try:
+        with pytest.raises(Rejected) as caught:
+            cap.quote(SH_ETF, START + timedelta(seconds=5))
+        assert caught.value.problem.code == "timeout"
+        client.quotes.get_snapshots.assert_not_called()
     finally:
         plugin.close()
