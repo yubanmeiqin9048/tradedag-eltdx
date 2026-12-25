@@ -36,6 +36,80 @@ def test_dragon_board_date_coverage_and_duplicates() -> None:
         plugin.close()
 
 
+def test_dragon_board_includes_in_scope_etfs_and_skips_out_of_scope_funds_and_bonds() -> None:
+    client = sdk()
+    plugin, cap = open_capability(Clock(), client)
+    day = START.date() - timedelta(days=1)
+    try:
+        rows = [
+            {"sc": 0, "code": "002685"},
+            {"sc": 1, "code": "688066"},
+            {"sc": 1, "code": "510300"},
+            {"sc": 1, "code": "551000"},
+            {"sc": 1, "code": "588000"},
+            {"sc": 0, "code": "158000"},
+            {"sc": 0, "code": "159915"},
+            {"sc": 0, "code": "159915"},
+            {"sc": 1, "code": "510301"},
+            {"sc": 1, "code": "510302"},
+            {"sc": 1, "code": "510304"},
+            {"sc": 1, "code": "501000"},
+            {"sc": 0, "code": "160119"},
+            {"sc": 1, "code": "508000"},
+            {"sc": 0, "code": "180101"},
+            {"sc": 1, "code": "113060"},
+            {"sc": 0, "code": "123001"},
+            {"sc": 2, "code": "920001"},
+        ]
+        response = Row(ok=True, tables=[Row(rows=rows), Row(rows=[{"mxt": day.isoformat()}])])
+        client.f10.call.return_value = response
+        assert cap.dragon_board(day, START, END).members == {
+            Security("SZ", "002685"),
+            Security("SH", "688066"),
+            Security("SH", "510300"),
+            Security("SH", "551000"),
+            Security("SH", "588000"),
+            Security("SZ", "158000"),
+            Security("SZ", "159915"),
+        }
+
+        response.tables[0].rows = [{"sc": 1, "code": "510300"}, {"sc": 0, "code": "159915"}]
+        assert cap.dragon_board(day, START, END).members == {
+            Security("SH", "510300"),
+            Security("SZ", "159915"),
+        }
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize(
+    ("sc", "code"),
+    [
+        (0, "600000"),
+        (1, "000001"),
+        (0, "510300"),
+        (1, "159915"),
+        (2, "000001"),
+        (2, "510300"),
+    ],
+)
+def test_dragon_board_rejects_market_mismatch_for_in_scope_stock_or_etf(sc: int, code: str) -> None:
+    client = sdk()
+    plugin, cap = open_capability(Clock(), client)
+    day = START.date() - timedelta(days=1)
+    try:
+        response = Row(
+            ok=True,
+            tables=[Row(rows=[{"sc": sc, "code": code}]), Row(rows=[{"mxt": day.isoformat()}])],
+        )
+        client.f10.call.return_value = response
+        with pytest.raises(Rejected) as caught:
+            cap.dragon_board(day, START, END)
+        assert caught.value.problem.code == "read_failed"
+    finally:
+        plugin.close()
+
+
 def test_daily_events_exclude_unclosed_dates_and_do_not_certify_absence() -> None:
     client = sdk()
     day = START.date() - timedelta(days=1)
