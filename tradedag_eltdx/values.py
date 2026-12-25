@@ -3,7 +3,16 @@ from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
-from app.plugin_api import Clock, Problem, Rejected, Security, Stamp, market_for
+from app.plugin_api import (
+    Clock,
+    Problem,
+    Rejected,
+    Security,
+    Stamp,
+    is_index_security,
+    is_market_reference,
+    market_for,
+)
 
 BEIJING = timezone(timedelta(hours=8))
 
@@ -15,23 +24,16 @@ def is_index(security: Security) -> bool:
     :param security: 目标证券身份。
     :return: 若为受支持的指数代码则返回 True。
     """
-    code = security.code
-    if not (isinstance(code, str) and len(code) == 6 and code.isascii() and code.isdigit()):
-        return False
-    if security.market == "SH":
-        return code.startswith(("000", "880"))
-    if security.market == "SZ":
-        return code.startswith("399")
-    return False
+    return is_index_security(security)
 
 
 def symbol(security: Security) -> str:
     """
-    核验沪深普通 A 股身份并生成 eltdx 代码格式（如 `sz000001`）。
+    核验沪深普通 A 股或场内 ETF 身份并生成 eltdx 代码格式（如 `sz000001`、`sh510300`）。
 
     :param security: 目标证券身份。
     :return: eltdx 使用的小写市场前缀代码。
-    :raises Rejected: 证券市场或代码不在沪深普通 A 股范围内时抛出 `unsupported`。
+    :raises Rejected: 证券市场或代码不在沪深标的范围时抛出 `unsupported`。
     """
     if market_for(security.code) != security.market:
         raise Rejected(Problem("unsupported", "不支持该证券市场或品种。", subject=security))
@@ -40,13 +42,13 @@ def symbol(security: Security) -> str:
 
 def market_symbol(security: Security) -> str:
     """
-    核验沪深普通 A 股或受支持指数身份并生成 eltdx 代码格式（如 `sh000300`）。
+    核验沪深普通 A 股、场内 ETF 或受支持指数身份并生成 eltdx 代码格式（如 `sh000300`）。
 
     :param security: 目标证券或指数身份。
     :return: eltdx 使用的小写市场前缀代码。
-    :raises Rejected: 不在沪深普通 A 股或指数范围内时抛出 `unsupported`。
+    :raises Rejected: 不在沪深标的范围或指数范围内时抛出 `unsupported`。
     """
-    if market_for(security.code) != security.market and not is_index(security):
+    if not is_market_reference(security):
         raise Rejected(Problem("unsupported", "不支持该证券市场或品种。", subject=security))
     return f"{security.market.lower()}{security.code}"
 

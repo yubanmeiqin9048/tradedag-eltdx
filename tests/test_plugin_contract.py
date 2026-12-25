@@ -96,7 +96,7 @@ def test_plugin_metadata_and_config_validation() -> None:
 
         assert manifest.plugin_id == "eltdx"
         assert manifest.name == "Eltdx 行情与选股"
-        assert manifest.version == "1.3.0"
+        assert manifest.version == "2.0.0"
         assert manifest.framework_version == FRAMEWORK_VERSION == 2
         assert manifest.requires_python == ">=3.14"
         assert dict(manifest.capabilities) == CAPABILITY_VERSIONS
@@ -159,7 +159,7 @@ def test_two_step_lifecycle_exposes_market_and_sources() -> None:
         assert isinstance(cap, MarketCapability)
         sources = plugin.capability(SOURCES_CAPABILITY_ID)
         assert isinstance(sources, SourcesCapability)
-        assert [strategy.strategy_id for strategy in sources.strategies()] == ["all_a_shares"]
+        assert [strategy.strategy_id for strategy in sources.strategies()] == ["all_a_shares", "all_etfs"]
         assert client.mock_calls == []
         assert plugin.capability("unknown") is None
 
@@ -358,6 +358,7 @@ def test_combined_market_and_sources_reload_isolates_instances_and_drains_old_sl
                     assert isinstance(new_sources, SourcesCapability)
                     assert new_sources.strategies() == (
                         SourceStrategy("all_a_shares", "全市场（沪深普通 A 股）"),
+                        SourceStrategy("all_etfs", "全市场（沪深场内 ETF）"),
                         SourceStrategy("board:880515", "通达信板块 880515"),
                     )
                     assert new_sources.read("board:880472", START.date(), END).status == "failed"

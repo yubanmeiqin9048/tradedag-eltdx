@@ -129,7 +129,21 @@ def test_index_facts_many_skips_finance_and_returns_name() -> None:
         plugin.close()
 
 
-@pytest.mark.parametrize("bad", [Security("SH", "399001"), Security("SZ", "880001"), Security("SH", "510300")])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        Security("SH", "399001"),
+        Security("SZ", "880001"),
+        Security("SH", "510301"),
+        Security("SH", "510302"),
+        Security("SH", "510303"),
+        Security("SH", "510304"),
+        Security("SH", "501000"),
+        Security("SZ", "160119"),
+        Security("SH", "508000"),
+        Security("SZ", "510300"),
+    ],
+)
 def test_unsupported_non_index_codes_still_rejected(bad: Security) -> None:
     plugin, cap = open_capability(Clock(), sdk())
     try:
