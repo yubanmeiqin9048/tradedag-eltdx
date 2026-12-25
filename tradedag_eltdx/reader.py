@@ -22,6 +22,7 @@ from app.plugin_api import (
     SecurityFacts,
     Stamp,
     is_etf_security,
+    is_index_security,
     is_ordinary_stock,
     market_for,
     price_tick,
@@ -29,7 +30,7 @@ from app.plugin_api import (
 from app.plugin_api.market import AuctionResult, AuctionSession, DragonBoard, MarketCapability, StopSignal
 
 from .transport import Budget, EltdxErrorTypes, RequestSlot
-from .values import BEIJING, check_identity, is_index, make_stamp, market_symbol, number, symbol
+from .values import BEIJING, check_identity, make_stamp, market_symbol, number, symbol
 
 type Prices = tuple[Decimal | None, Decimal | None]
 type MacQuoteReader = Callable[[tuple[Security, ...], tuple[str, ...], Budget], dict[Security, dict[str, Any]]]
@@ -49,7 +50,7 @@ class _DirectoryInvalid(Exception):
 
 
 def _validate_directory_row(security: Security, row: Any) -> None:
-    if is_index(security):
+    if is_index_security(security):
         return
     multiple = getattr(row, "multiple", None)
     if multiple is not None and (type(multiple) is not int or multiple != 100):
@@ -681,7 +682,7 @@ class EltdxMarketCapability(MarketCapability):
         last = number(getattr(raw, "last_price", None), price=True)
         pct = (last / previous - 1) * 100 if previous and last else None
         name = info.name if info is not None else None
-        if is_index(security) or info is None:
+        if is_index_security(security) or info is None:
             upper, lower = None, None
         elif is_etf_security(security):
             if info.exchange_traded_etf is False or special_limits is None:
@@ -802,7 +803,7 @@ class EltdxMarketCapability(MarketCapability):
         :raises Rejected: 超时、证券缺失或上游失败时抛出。
         """
         code = market_symbol(security)
-        index_mode = is_index(security)
+        index_mode = is_index_security(security)
 
         def collect(budget: Budget) -> Quote:
             day = self.clock.now().astimezone(BEIJING).date()
@@ -885,7 +886,7 @@ class EltdxMarketCapability(MarketCapability):
                     try:
                         if is_etf_security(security):
                             names[security] = (self._security_info(security, day, budget), [])
-                        elif limits and not is_index(security):
+                        elif limits and not is_index_security(security):
                             names[security] = self._ordinary_quote_directory(security, day, budget)
                     except _DirectoryInvalid as exc:
                         result[security] = exc.problem
@@ -940,7 +941,7 @@ class EltdxMarketCapability(MarketCapability):
                     )
                     if iopv_value is not None:
                         quote = replace(quote, iopv=iopv_value)
-                    if is_index(security):
+                    if is_index_security(security):
                         result[security] = quote
                         continue
                     code = market_symbol(security)
@@ -968,25 +969,26 @@ class EltdxMarketCapability(MarketCapability):
 
         return self._slot.run(deadline, collect, stop=stop)
 
-    def _read_t_plus_zero(self, securities: tuple[Security, ...], budget: Budget) -> dict[Security, bool | None]:
+    def _read_mac_field(
+        self, securities: tuple[Security, ...], field: str, budget: Budget
+    ) -> dict[Security, dict[str, Any]] | None:
         if not securities or self._mac_reader is None:
             return {}
         try:
-            raw = self._mac_reader(securities, ("t_plus_zero",), budget)
+            return self._mac_reader(securities, (field,), budget)
         except (*self._soft_errors, *self._errors.transport_errors):
             budget.remaining()
-            return {}
+            return None
+
+    def _read_t_plus_zero(self, securities: tuple[Security, ...], budget: Budget) -> dict[Security, bool | None]:
+        raw = self._read_mac_field(securities, "t_plus_zero", budget) or {}
         return {security: _parse_t_plus_zero(raw.get(security)) for security in securities}
 
     def _read_iopv(
         self, securities: tuple[Security, ...], budget: Budget
     ) -> tuple[dict[Security, Decimal | None], bool]:
-        if not securities or self._mac_reader is None:
-            return {}, False
-        try:
-            raw = self._mac_reader(securities, ("iopv",), budget)
-        except (*self._soft_errors, *self._errors.transport_errors):
-            budget.remaining()
+        raw = self._read_mac_field(securities, "iopv", budget)
+        if raw is None:
             return {}, True
         return {
             security: _parse_positive_decimal((raw.get(security) or {}).get("iopv"), _IOPV_QUANT)
@@ -1012,7 +1014,7 @@ class EltdxMarketCapability(MarketCapability):
         :raises Rejected: 超时、证券缺失或上游失败时抛出。
         """
         code = market_symbol(security)
-        index_mode = is_index(security)
+        index_mode = is_index_security(security)
 
         def collect(budget: Budget) -> SecurityFacts:
             day = self.clock.now().astimezone(BEIJING).date()
@@ -1093,7 +1095,7 @@ class EltdxMarketCapability(MarketCapability):
             if financial:
                 stock_securities = tuple(sec for sec in securities if is_ordinary_stock(sec))
                 for security in securities:
-                    if is_index(security):
+                    if is_index_security(security):
                         result[security] = _index_facts(security, self._stamp())
                     elif not is_ordinary_stock(security):
                         result[security] = SecurityFacts(security, self._stamp(), None, None, None)
@@ -1123,7 +1125,7 @@ class EltdxMarketCapability(MarketCapability):
                         )
             else:
                 for security in securities:
-                    if is_index(security):
+                    if is_index_security(security):
                         result[security] = _index_facts(security, self._stamp())
                     else:
                         result[security] = SecurityFacts(security, self._stamp(), None, None, None)
@@ -1136,7 +1138,7 @@ class EltdxMarketCapability(MarketCapability):
                     except _DirectoryInvalid as exc:
                         result[security] = exc.problem
                         continue
-                    if is_index(security):
+                    if is_index_security(security):
                         result[security] = replace(
                             entry,
                             stamp=self._stamp(),

@@ -671,6 +671,18 @@ def test_facts_many_skips_finance_and_industry_for_etfs_and_batches_mac_t0() -> 
         plugin.close()
 
 
+def _requested_securities(command: Any) -> list[tuple[int, str]]:
+    req = command.build_request()
+    count = unpack_from("<H", req, 32)[0]
+    return [
+        (
+            unpack_from("<H", req, 34 + idx * 24)[0],
+            req[36 + idx * 24 : 58 + idx * 24].split(b"\x00", 1)[0].decode("ascii"),
+        )
+        for idx in range(count)
+    ]
+
+
 def test_native_mac_reader_chunks_t_plus_zero_batches_at_80(monkeypatch: pytest.MonkeyPatch) -> None:
     from eltdx import mac
 
@@ -685,16 +697,8 @@ def test_native_mac_reader_chunks_t_plus_zero_batches_at_80(monkeypatch: pytest.
     connection = upstream.return_value.__enter__.return_value = Mock()
 
     def execute_mac(command: Any) -> Any:
-        req = command.build_request()
-        count = unpack_from("<H", req, 32)[0]
-        requested = [
-            (
-                unpack_from("<H", req, 34 + idx * 24)[0],
-                req[36 + idx * 24 : 58 + idx * 24].split(b"\x00", 1)[0].decode("ascii"),
-            )
-            for idx in range(count)
-        ]
-        chunk_sizes.append(count)
+        requested = _requested_securities(command)
+        chunk_sizes.append(len(requested))
         packet = _mac_quotes_packet(
             [
                 (market_id, code, f"ETF{code}", 0x80000 if int(code[-1]) % 2 else 0, None)
@@ -755,15 +759,7 @@ def test_quote_many_reads_iopv_on_demand_via_mac_wire_and_nulls_non_positive_or_
     connection = upstream.return_value.__enter__.return_value = Mock()
 
     def execute_mac(command: Any) -> Any:
-        req = command.build_request()
-        count = unpack_from("<H", req, 32)[0]
-        requested = [
-            (
-                unpack_from("<H", req, 34 + idx * 24)[0],
-                req[36 + idx * 24 : 58 + idx * 24].split(b"\x00", 1)[0].decode("ascii"),
-            )
-            for idx in range(count)
-        ]
+        requested = _requested_securities(command)
         wire_requested.append(requested)
         packet = _mac_quotes_packet(
             [

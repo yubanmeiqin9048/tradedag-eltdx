@@ -9,22 +9,11 @@ from app.plugin_api import (
     Rejected,
     Security,
     Stamp,
-    is_index_security,
     is_market_reference,
     market_for,
 )
 
 BEIJING = timezone(timedelta(hours=8))
-
-
-def is_index(security: Security) -> bool:
-    """
-    识别沪深主要指数与板块指数代码（沪市 `000xxx`/`880xxx`，深市 `399xxx`）。
-
-    :param security: 目标证券身份。
-    :return: 若为受支持的指数代码则返回 True。
-    """
-    return is_index_security(security)
 
 
 def symbol(security: Security) -> str:
