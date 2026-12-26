@@ -769,7 +769,8 @@ def test_market_v5_optional_stubs_follow_contract() -> None:
         assert trades_missing.value.problem.code == "missing_input"
         assert trades_missing.value.problem.subject == STOCK
 
-        assert cap.historical_day_facts((STOCK, ETF, HS300), START.date(), END) == {}
+        facts = cap.historical_day_facts((STOCK, ETF, HS300), START.date(), END)
+        assert set(facts) == {STOCK, ETF, HS300}
 
         with pytest.raises(Rejected) as unsupported:
             cap.historical_day_facts((Security("SH", "510301"),), START.date(), END)
