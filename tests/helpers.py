@@ -52,6 +52,17 @@ def sdk() -> Mock:
     client.codes.list.return_value = [record(name="普通股", category="a_share")]
     client.codes.list.side_effect = lambda market, start=0, limit=1600: [] if start else DEFAULT
     client.limits.scan_special.return_value = []
+    client.trades.history_batch.side_effect = lambda code, trading_date, start=0, count=1800: Row(
+        exchange=code[:2],
+        market_id=int(code.startswith("sh")),
+        code=code[2:],
+        start=start,
+        request_count=count,
+        count=0,
+        trading_date=trading_date,
+        price_base_raw_f32=None,
+        column=lambda _name: (),
+    )
     client.transport.server_date = START.date()
     client.session.heartbeat.return_value = Row(server_date=START.date())
     return client
