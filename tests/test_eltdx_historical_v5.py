@@ -1,0 +1,778 @@
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from types import SimpleNamespace as Row
+
+import pytest
+from app.plugin_api import (
+    CorporateAction,
+    Rejected,
+    Security,
+)
+from helpers import BEIJING, END, START, STOCK, Clock, open_capability, record, sdk
+
+ETF = Security("SH", "510300")
+ETF_551 = Security("SH", "551000")
+HS300 = Security("SH", "000300")
+
+
+def test_capital_changes_parses_xdxr_and_share_changes_sorted_by_ex_date() -> None:
+    client = sdk()
+    client.corporate.capital_changes.return_value = record(
+        records=[
+            record(
+                date=date(2024, 7, 1),
+                category_raw=5,
+                c1_value=100_000_000.0,
+                c2_value=120_000_000.0,
+                c3_value=110_000_000.0,
+                c4_value=130_000_000.0,
+            ),
+            record(
+                date=date(2023, 6, 15),
+                category_raw=1,
+                c1_value=2.5,
+                c2_value=8.0,
+                c3_value=3.0,
+                c4_value=1.5,
+            ),
+            record(
+                date=date(2023, 6, 15),
+                category_raw=2,
+                c1_value=0.0,
+                c2_value=0.0,
+                c3_value=95_000_000.0,
+                c4_value=100_000_000.0,
+            ),
+            record(
+                date=date(2024, 1, 10),
+                category_raw=13,
+                c1_value=1.0,
+                c2_value=2.0,
+                c3_value=3.0,
+                c4_value=4.0,
+            ),
+            record(
+                date=date(2025, 5, 20),
+                category_raw=10,
+                c1_value=0.0,
+                c2_value=0.0,
+                c3_value=0.0,
+                c4_value=135_000_000.0,
+            ),
+        ]
+    )
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        result = cap.capital_changes(STOCK, END)
+        assert result.security == STOCK
+        assert result.stamp.source == "eltdx"
+        assert result.actions == (
+            CorporateAction(
+                ex_date=date(2023, 6, 15),
+                cash_dividend_per_10=Decimal("2.5"),
+                bonus_shares_per_10=Decimal("3.0"),
+                rights_shares_per_10=Decimal("1.5"),
+                rights_price=Decimal("8.0"),
+            ),
+            CorporateAction(
+                ex_date=date(2023, 6, 15),
+                circulating_shares_after=Decimal("95000000.0"),
+                total_shares_after=Decimal("100000000.0"),
+            ),
+            CorporateAction(
+                ex_date=date(2024, 7, 1),
+                circulating_shares_after=Decimal("110000000.0"),
+                total_shares_after=Decimal("130000000.0"),
+            ),
+            CorporateAction(
+                ex_date=date(2025, 5, 20),
+                circulating_shares_after=None,
+                total_shares_after=Decimal("135000000.0"),
+            ),
+        )
+        client.corporate.capital_changes.assert_called_once_with("sz000001")
+    finally:
+        plugin.close()
+
+
+def test_capital_changes_returns_empty_for_indices_without_upstream_call() -> None:
+    client = sdk()
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        result = cap.capital_changes(HS300, END)
+        assert result.security == HS300
+        assert result.actions == ()
+        client.corporate.capital_changes.assert_not_called()
+    finally:
+        plugin.close()
+
+
+def test_capital_changes_supports_etf_and_rejects_identity_or_date_mismatch() -> None:
+    client = sdk()
+    client.corporate.capital_changes.return_value = Row(
+        exchange="sh",
+        code="510300",
+        market_id=1,
+        records=[
+            Row(
+                exchange="sh",
+                code="510300",
+                market_id=1,
+                date=date(2024, 12, 20),
+                category_raw=1,
+                c1_value=0.65,
+                c2_value=0.0,
+                c3_value=0.0,
+                c4_value=0.0,
+            )
+        ],
+    )
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        result = cap.capital_changes(ETF, END)
+        assert result.security == ETF
+        assert result.actions == (CorporateAction(ex_date=date(2024, 12, 20), cash_dividend_per_10=Decimal("0.65")),)
+
+        client.corporate.capital_changes.return_value = Row(
+            exchange="sh",
+            code="510300",
+            market_id=1,
+            records=[
+                Row(
+                    exchange="sh",
+                    code="510300",
+                    market_id=1,
+                    date=None,
+                    category_raw=1,
+                    c1_value=0.5,
+                    c2_value=0.0,
+                    c3_value=0.0,
+                    c4_value=0.0,
+                )
+            ],
+        )
+        with pytest.raises(Rejected) as missing_date:
+            cap.capital_changes(ETF, END)
+        assert missing_date.value.problem.code == "read_failed"
+
+        client.corporate.capital_changes.return_value = Row(
+            exchange="sz",
+            code="000001",
+            market_id=0,
+            records=[],
+        )
+        with pytest.raises(Rejected) as wrong_id:
+            cap.capital_changes(ETF, END)
+        assert wrong_id.value.problem.code == "read_failed"
+    finally:
+        plugin.close()
+
+
+def _kline(
+    at: datetime,
+    *,
+    open_milli: int,
+    high_milli: int,
+    low_milli: int,
+    close_milli: int,
+    volume_lots: float | None = 120.0,
+    amount: float = 123456.78,
+    last_close_price_milli: int | None = None,
+) -> Row:
+    return Row(
+        time=at,
+        open=open_milli / 1000.0 + 1e-9,
+        high=high_milli / 1000.0 + 1e-9,
+        low=low_milli / 1000.0 - 1e-9,
+        close=close_milli / 1000.0 + 1e-9,
+        open_price_milli=open_milli,
+        high_price_milli=high_milli,
+        low_price_milli=low_milli,
+        close_price_milli=close_milli,
+        last_close_price_milli=last_close_price_milli,
+        volume_lots=volume_lots,
+        amount=amount,
+    )
+
+
+def test_daily_bars_range_paginates_stops_early_and_uses_milli_prices() -> None:
+    client = sdk()
+    all_days = [date(2024, 1, 1) + timedelta(days=i) for i in range(1200)]
+    all_bars = [
+        _kline(
+            datetime(d.year, d.month, d.day, 9, 30, tzinfo=BEIJING),
+            open_milli=10000 + i * 10,
+            high_milli=10500 + i * 10,
+            low_milli=9800 + i * 10,
+            close_milli=10250 + i * 10,
+            volume_lots=50.5,
+            amount=51234.5,
+        )
+        for i, d in enumerate(all_days)
+    ]
+    calls: list[tuple[int, int, str]] = []
+
+    def get_bars(
+        code: str,
+        *,
+        period: str,
+        adjust: str,
+        start: int,
+        count: int,
+        all_pages: bool,
+        bar_time: str,
+    ) -> Row:
+        assert (code, period, adjust, all_pages, bar_time) == ("sz000001", "day", "none", False, "start")
+        calls.append((start, count, adjust))
+        chunk = list(reversed(all_bars))[start : start + count][::-1]
+        return record(bars=chunk)
+
+    client.bars.get.side_effect = get_bars
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        start_d = all_days[395]
+        end_d = all_days[405]
+        result = cap.daily_bars_range(STOCK, start_d, end_d, END)
+        assert result.security == STOCK
+        assert result.start_date == start_d
+        assert result.end_date == end_d
+        assert result.delisted is False
+        assert len(result.bars) == 11
+        assert [b.trading_date for b in result.bars] == all_days[395:406]
+        assert result.bars[0].open == Decimal("13.95")
+        assert result.bars[0].close == Decimal("14.20")
+        assert result.bars[0].volume_shares == Decimal("5050.0")
+        assert result.bars[0].amount == Decimal("51234.5")
+        assert calls == [(0, 800, "none"), (800, 800, "none")]
+        client.delisted_bars.get.assert_not_called()
+    finally:
+        plugin.close()
+
+
+def test_daily_bars_range_preloads_directory_for_etf_three_decimals_and_supports_index() -> None:
+    events: list[str] = []
+    client = sdk()
+
+    def list_codes(market: str, start: int = 0, limit: int = 1600) -> list[Row]:
+        if start:
+            return []
+        events.append(f"codes:{market}")
+        return [
+            Row(exchange="sh", code="551000", name="样本551ETF", category="etf", multiple=100, decimal=3),
+            Row(exchange="sh", code="000300", name="沪深300", category="index", multiple=100, decimal=2),
+        ]
+
+    def get_bars(code: str, **_kwargs: object) -> Row:
+        events.append(f"bars:{code}")
+        if code == "sh551000":
+            return Row(
+                exchange="sh",
+                code="551000",
+                market_id=1,
+                bars=[
+                    _kline(
+                        datetime(2025, 3, 10, 9, 30, tzinfo=BEIJING),
+                        open_milli=3841,
+                        high_milli=3865,
+                        low_milli=3830,
+                        close_milli=3842,
+                        volume_lots=200,
+                        amount=76840.0,
+                    )
+                ],
+            )
+        return Row(
+            exchange="sh",
+            code="000300",
+            market_id=1,
+            bars=[
+                _kline(
+                    datetime(2025, 3, 10, 9, 30, tzinfo=BEIJING),
+                    open_milli=3900120,
+                    high_milli=3920500,
+                    low_milli=3880000,
+                    close_milli=3915250,
+                    volume_lots=99999,
+                    amount=250000000000.0,
+                )
+            ],
+        )
+
+    client.codes.list.side_effect = list_codes
+    client.bars.get.side_effect = get_bars
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        etf_res = cap.daily_bars_range(ETF_551, date(2025, 3, 1), date(2025, 3, 31), END)
+        assert events[:2] == ["codes:sh", "bars:sh551000"]
+        assert len(etf_res.bars) == 1
+        assert etf_res.bars[0].open == Decimal("3.841")
+        assert etf_res.bars[0].close == Decimal("3.842")
+        assert etf_res.bars[0].volume_shares == Decimal(20000)
+
+        idx_res = cap.daily_bars_range(HS300, date(2025, 3, 1), date(2025, 3, 31), END)
+        assert len(idx_res.bars) == 1
+        assert idx_res.bars[0].close == Decimal("3915.25")
+        assert idx_res.bars[0].volume_shares is None
+        assert idx_res.bars[0].amount == Decimal("250000000000.0")
+    finally:
+        plugin.close()
+
+
+def test_daily_bars_range_falls_back_to_delisted_bars_for_ordinary_stock() -> None:
+    delisted_stock = Security("SZ", "000018")
+    client = sdk()
+    client.bars.get.return_value = Row(exchange="sz", code="000018", market_id=0, bars=[])
+    client.delisted_bars.get.return_value = Row(
+        exchange="sz",
+        code="000018",
+        market_id=0,
+        bars=[
+            _kline(
+                datetime(2022, 6, 1, 0, 0, tzinfo=BEIJING),
+                open_milli=1200,
+                high_milli=1250,
+                low_milli=1180,
+                close_milli=1230,
+                volume_lots=300,
+                amount=36900.0,
+            ),
+            _kline(
+                datetime(2022, 6, 2, 0, 0, tzinfo=BEIJING),
+                open_milli=1230,
+                high_milli=1260,
+                low_milli=1190,
+                close_milli=1210,
+                volume_lots=150,
+                amount=18150.0,
+            ),
+            _kline(
+                datetime(2022, 6, 10, 0, 0, tzinfo=BEIJING),
+                open_milli=1100,
+                high_milli=1120,
+                low_milli=1050,
+                close_milli=1080,
+                volume_lots=80,
+                amount=8640.0,
+            ),
+        ],
+    )
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        result = cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 5), END)
+        assert result.security == delisted_stock
+        assert result.delisted is True
+        assert [b.trading_date for b in result.bars] == [date(2022, 6, 1), date(2022, 6, 2)]
+        assert result.bars[0].close == Decimal("1.23")
+        assert result.bars[0].volume_shares == Decimal(30000)
+        client.delisted_bars.get.assert_called_once_with("000018", period="day", all_pages=True)
+
+        client.delisted_bars.get.return_value = Row(exchange="sz", code="000018", market_id=0, bars=[])
+        empty_res = cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 5), END)
+        assert empty_res.bars == ()
+        assert empty_res.delisted is False
+
+        with pytest.raises(Rejected) as invalid_range:
+            cap.daily_bars_range(delisted_stock, date(2022, 6, 5), date(2022, 6, 1), END)
+        assert invalid_range.value.problem.code == "invalid"
+
+        client.delisted_bars.get.reset_mock()
+        client.bars.get.return_value = Row(exchange="sh", code="510300", market_id=1, bars=[])
+        etf_empty = cap.daily_bars_range(ETF, date(2022, 6, 1), date(2022, 6, 5), END)
+        assert etf_empty.bars == () and etf_empty.delisted is False
+        client.delisted_bars.get.assert_not_called()
+    finally:
+        plugin.close()
+
+
+def _minute_points(trading_date: date, *, base_milli: int, step_milli: int = 10, volume: int | None = 5) -> list[Row]:
+    points: list[Row] = []
+    idx = 0
+    for session_start in (
+        datetime(trading_date.year, trading_date.month, trading_date.day, 9, 31, tzinfo=BEIJING),
+        datetime(trading_date.year, trading_date.month, trading_date.day, 13, 1, tzinfo=BEIJING),
+    ):
+        for offset in range(120):
+            at = session_start + timedelta(minutes=offset)
+            milli = base_milli + (idx % 5) * step_milli
+            points.append(
+                Row(
+                    index=idx,
+                    time_label=at.strftime("%H:%M"),
+                    time=at,
+                    price=milli / 1000.0 + 1e-9,
+                    price_milli=milli,
+                    volume=volume,
+                )
+            )
+            idx += 1
+    return points
+
+
+def test_intraday_bars_prefers_native_1m_ohlc_when_within_window() -> None:
+    events: list[str] = []
+    client = sdk()
+
+    def list_codes(market: str, start: int = 0, limit: int = 1600) -> list[Row]:
+        if start:
+            return []
+        events.append(f"codes:{market}")
+        return [Row(exchange="sz", code="000001", name="平安银行", category="a_share", multiple=100, decimal=2)]
+
+    target_day = date(2026, 11, 19)
+    prev_day = date(2026, 11, 18)
+    next_day = date(2026, 11, 20)
+
+    bars = [
+        _kline(
+            datetime(prev_day.year, prev_day.month, prev_day.day, 14, 59, tzinfo=BEIJING),
+            open_milli=10000,
+            high_milli=10050,
+            low_milli=9980,
+            close_milli=10020,
+            volume_lots=10,
+            amount=10020.0,
+        ),
+        _kline(
+            datetime(target_day.year, target_day.month, target_day.day, 9, 30, tzinfo=BEIJING),
+            open_milli=10100,
+            high_milli=10180,
+            low_milli=10080,
+            close_milli=10150,
+            volume_lots=25,
+            amount=25375.0,
+        ),
+        _kline(
+            datetime(target_day.year, target_day.month, target_day.day, 9, 31, tzinfo=BEIJING),
+            open_milli=10150,
+            high_milli=10200,
+            low_milli=10120,
+            close_milli=10190,
+            volume_lots=30,
+            amount=30570.0,
+        ),
+        _kline(
+            datetime(next_day.year, next_day.month, next_day.day, 9, 30, tzinfo=BEIJING),
+            open_milli=10200,
+            high_milli=10250,
+            low_milli=10180,
+            close_milli=10220,
+            volume_lots=12,
+            amount=12264.0,
+        ),
+    ]
+
+    def get_bars(code: str, **kwargs: object) -> Row:
+        events.append(f"bars:{code}:{kwargs['period']}:{kwargs['start']}")
+        assert kwargs["period"] == "1m"
+        assert kwargs["adjust"] == "none"
+        return record(bars=bars if kwargs["start"] == 0 else [])
+
+    client.codes.list.side_effect = list_codes
+    client.bars.get.side_effect = get_bars
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        result = cap.intraday_bars(STOCK, target_day, END)
+        assert events[:2] == ["codes:sz", "bars:sz000001:1m:0"]
+        assert result.security == STOCK
+        assert result.trading_date == target_day
+        assert result.series_kind == "ohlc"
+        assert result.previous_close == Decimal("10.02")
+        assert result.open_price == Decimal("10.10")
+        assert len(result.bars) == 2
+        assert result.bars[0].start == datetime(2026, 11, 19, 9, 30, tzinfo=BEIJING)
+        assert result.bars[0].end == datetime(2026, 11, 19, 9, 31, tzinfo=BEIJING)
+        assert result.bars[0].open == Decimal("10.10")
+        assert result.bars[0].high == Decimal("10.18")
+        assert result.bars[0].low == Decimal("10.08")
+        assert result.bars[0].close == Decimal("10.15")
+        assert result.bars[0].volume_shares == Decimal(2500)
+        assert result.bars[0].amount == Decimal("25375.0")
+        assert result.bars[1].close == Decimal("10.19")
+        client.minutes.history.assert_not_called()
+    finally:
+        plugin.close()
+
+
+def test_intraday_bars_stitches_target_day_split_across_multiple_1m_pages() -> None:
+    client = sdk()
+    prev_day = date(2026, 11, 16)
+    target_day = date(2026, 11, 17)
+    newer_days = [date(2026, 11, 18), date(2026, 11, 19), date(2026, 11, 20)]
+
+    def day_1m_bars(day: date, base_milli: int) -> list[Row]:
+        rows: list[Row] = []
+        for start_h, start_m in ((9, 30), (13, 0)):
+            anchor = datetime(day.year, day.month, day.day, start_h, start_m, tzinfo=BEIJING)
+            for minute in range(120):
+                milli = base_milli + minute
+                rows.append(
+                    _kline(
+                        anchor + timedelta(minutes=minute),
+                        open_milli=milli,
+                        high_milli=milli + 10,
+                        low_milli=milli - 10,
+                        close_milli=milli,
+                        volume_lots=5,
+                        amount=5000.0,
+                    )
+                )
+        return rows
+
+    all_bars = [
+        _kline(
+            datetime(prev_day.year, prev_day.month, prev_day.day, 14, 59, tzinfo=BEIJING),
+            open_milli=9900,
+            high_milli=9950,
+            low_milli=9880,
+            close_milli=9910,
+        ),
+        *day_1m_bars(target_day, 10000),
+        *(bar_row for d in newer_days for bar_row in day_1m_bars(d, 10500)),
+    ]
+    starts: list[int] = []
+
+    def get_bars(
+        code: str,
+        *,
+        period: str,
+        adjust: str,
+        start: int,
+        count: int,
+        all_pages: bool,
+        bar_time: str,
+    ) -> Row:
+        assert (code, period, adjust, all_pages, bar_time) == ("sz000001", "1m", "none", False, "start")
+        starts.append(start)
+        chunk = list(reversed(all_bars))[start : start + count][::-1]
+        return record(bars=chunk)
+
+    client.bars.get.side_effect = get_bars
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        result = cap.intraday_bars(STOCK, target_day, END)
+        assert starts == [0, 800]
+        assert result.series_kind == "ohlc"
+        assert result.previous_close == Decimal("9.91")
+        assert result.open_price == Decimal("10.00")
+        assert len(result.bars) == 240
+        assert result.bars[0].start == datetime(2026, 11, 17, 9, 30, tzinfo=BEIJING)
+        assert result.bars[-1].end == datetime(2026, 11, 17, 15, 0, tzinfo=BEIJING)
+        assert [b.start for b in result.bars] == sorted(b.start for b in result.bars)
+        client.minutes.history.assert_not_called()
+    finally:
+        plugin.close()
+
+
+def test_intraday_bars_returns_empty_ohlc_when_suspended_day_bracketed_by_1m_window() -> None:
+    client = sdk()
+    client.bars.get.return_value = record(
+        bars=[
+            _kline(
+                datetime(2026, 11, 17, 14, 59, tzinfo=BEIJING),
+                open_milli=10000,
+                high_milli=10010,
+                low_milli=9990,
+                close_milli=10000,
+            ),
+            _kline(
+                datetime(2026, 11, 19, 9, 30, tzinfo=BEIJING),
+                open_milli=10200,
+                high_milli=10250,
+                low_milli=10180,
+                close_milli=10220,
+            ),
+        ]
+    )
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        result = cap.intraday_bars(STOCK, date(2026, 11, 18), END)
+        assert result.series_kind == "ohlc"
+        assert result.previous_close == Decimal("10.00")
+        assert result.open_price is None
+        assert result.bars == ()
+        client.minutes.history.assert_not_called()
+    finally:
+        plugin.close()
+
+
+def test_intraday_bars_falls_back_to_240_point_minutes_history_for_multi_year_stock_etf_and_index() -> None:
+    client = sdk()
+    old_day = date(2022, 8, 12)
+    events: list[str] = []
+
+    def list_codes(market: str, start: int = 0, limit: int = 1600) -> list[Row]:
+        if start:
+            return []
+        events.append(f"codes:{market}")
+        if market == "sh":
+            return [
+                Row(exchange="sh", code="551000", name="样本551ETF", category="etf", multiple=100, decimal=3),
+                Row(exchange="sh", code="000300", name="沪深300", category="index", multiple=100, decimal=2),
+            ]
+        return [Row(exchange="sz", code="000001", name="平安银行", category="a_share", multiple=100, decimal=2)]
+
+    recent_bar = _kline(
+        datetime(2026, 11, 19, 9, 30, tzinfo=BEIJING),
+        open_milli=10000,
+        high_milli=10100,
+        low_milli=9950,
+        close_milli=10050,
+    )
+
+    def get_bars(code: str, **_kwargs: object) -> Row:
+        return Row(exchange=code[:2], code=code[2:], market_id=int(code.startswith("sh")), bars=[recent_bar])
+
+    def get_minutes_history(code: str, trading_date: date) -> Row:
+        events.append(f"minutes:{code}:{trading_date.isoformat()}")
+        if code == "sz000001":
+            return Row(
+                exchange="sz",
+                code="000001",
+                market_id=0,
+                trading_date=trading_date,
+                prev_close=12.34000015258789,
+                open_price=None,
+                points=tuple(_minute_points(trading_date, base_milli=12400, step_milli=10, volume=7)),
+            )
+        if code == "sh551000":
+            return Row(
+                exchange="sh",
+                code="551000",
+                market_id=1,
+                trading_date=trading_date,
+                prev_close=3.841999999,
+                open_price=3.845,
+                points=tuple(_minute_points(trading_date, base_milli=3842, step_milli=1, volume=10)),
+            )
+        return Row(
+            exchange="sh",
+            code="000300",
+            market_id=1,
+            trading_date=trading_date,
+            prev_close=4150.25,
+            open_price=None,
+            points=tuple(_minute_points(trading_date, base_milli=4160000, step_milli=500, volume=999)),
+        )
+
+    client.codes.list.side_effect = list_codes
+    client.bars.get.side_effect = get_bars
+    client.minutes.history.side_effect = get_minutes_history
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        stock_res = cap.intraday_bars(STOCK, old_day, END)
+        assert stock_res.series_kind == "tick_series"
+        assert stock_res.trading_date == old_day
+        assert stock_res.previous_close == Decimal("12.34")
+        assert stock_res.open_price == Decimal("12.40")
+        assert len(stock_res.bars) == 240
+        assert stock_res.bars[0].start == datetime(2022, 8, 12, 9, 30, tzinfo=BEIJING)
+        assert stock_res.bars[0].end == datetime(2022, 8, 12, 9, 31, tzinfo=BEIJING)
+        assert stock_res.bars[119].end == datetime(2022, 8, 12, 11, 30, tzinfo=BEIJING)
+        assert stock_res.bars[120].start == datetime(2022, 8, 12, 13, 0, tzinfo=BEIJING)
+        assert stock_res.bars[-1].end == datetime(2022, 8, 12, 15, 0, tzinfo=BEIJING)
+        assert stock_res.bars[0].open == Decimal("12.40")
+        assert stock_res.bars[0].close == Decimal("12.40")
+        assert stock_res.bars[0].volume_shares == Decimal(700)
+        assert stock_res.bars[0].amount == Decimal("8680.00")
+
+        etf_res = cap.intraday_bars(ETF_551, old_day, END)
+        assert events.index("codes:sh") < events.index(f"minutes:sh551000:{old_day.isoformat()}")
+        assert etf_res.series_kind == "tick_series"
+        assert etf_res.previous_close == Decimal("3.842")
+        assert etf_res.open_price == Decimal("3.845")
+        assert len(etf_res.bars) == 240
+        assert etf_res.bars[0].close == Decimal("3.842")
+        assert etf_res.bars[1].close == Decimal("3.843")
+        assert etf_res.bars[0].volume_shares == Decimal(1000)
+        assert etf_res.bars[0].amount == Decimal("3842.00")
+
+        idx_res = cap.intraday_bars(HS300, old_day, END)
+        assert idx_res.series_kind == "tick_series"
+        assert idx_res.previous_close == Decimal("4150.25")
+        assert idx_res.open_price == Decimal("4160.00")
+        assert len(idx_res.bars) == 240
+        assert idx_res.bars[0].volume_shares is None
+        assert idx_res.bars[0].amount is None
+    finally:
+        plugin.close()
+
+
+def test_intraday_bars_handles_suspended_minutes_history_and_rejects_bad_date_or_etf_precision() -> None:
+    client = sdk()
+    old_day = date(2022, 9, 1)
+    client.bars.get.return_value = record(bars=[])
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        client.minutes.history.return_value = Row(
+            exchange="sz",
+            code="000001",
+            market_id=0,
+            trading_date=old_day,
+            prev_close=10.5,
+            open_price=None,
+            points=(),
+        )
+        empty_res = cap.intraday_bars(STOCK, old_day, END)
+        assert empty_res.series_kind == "tick_series"
+        assert empty_res.previous_close == Decimal("10.50")
+        assert empty_res.open_price is None
+        assert empty_res.bars == ()
+
+        client.minutes.history.return_value = Row(
+            exchange="sz",
+            code="000001",
+            market_id=0,
+            trading_date=old_day,
+            prev_close=10.5,
+            open_price=None,
+            points=tuple(_minute_points(old_day, base_milli=10500, step_milli=0, volume=0)),
+        )
+        zero_vol_res = cap.intraday_bars(STOCK, old_day, END)
+        assert zero_vol_res.bars == ()
+        assert zero_vol_res.open_price is None
+        assert zero_vol_res.previous_close == Decimal("10.50")
+
+        client.minutes.history.return_value = Row(
+            exchange="sz",
+            code="000001",
+            market_id=0,
+            trading_date=date(2022, 9, 2),
+            prev_close=10.5,
+            open_price=None,
+            points=tuple(_minute_points(date(2022, 9, 2), base_milli=10500)),
+        )
+        with pytest.raises(Rejected) as wrong_date:
+            cap.intraday_bars(STOCK, old_day, END)
+        assert wrong_date.value.problem.code == "read_failed"
+    finally:
+        plugin.close()
+
+    bad_client = sdk()
+    bad_client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        [] if start else [Row(exchange="sh", code="551000", name="错位ETF", category="etf", multiple=100, decimal=2)]
+    )
+    bad_plugin, bad_cap = open_capability(Clock(), bad_client)
+    try:
+        with pytest.raises(Rejected) as bad_precision:
+            bad_cap.intraday_bars(ETF_551, old_day, END)
+        assert bad_precision.value.problem.code == "read_failed"
+    finally:
+        bad_plugin.close()
+
+
+def test_market_v5_optional_stubs_follow_contract() -> None:
+    client = sdk()
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        with pytest.raises(Rejected) as trades_missing:
+            cap.historical_trades(STOCK, START.date(), END)
+        assert trades_missing.value.problem.code == "missing_input"
+        assert trades_missing.value.problem.subject == STOCK
+
+        assert cap.historical_day_facts((STOCK, ETF, HS300), START.date(), END) == {}
+
+        with pytest.raises(Rejected) as unsupported:
+            cap.historical_day_facts((Security("SH", "510301"),), START.date(), END)
+        assert unsupported.value.problem.code == "unsupported"
+    finally:
+        plugin.close()
