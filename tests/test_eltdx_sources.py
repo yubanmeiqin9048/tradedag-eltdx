@@ -39,7 +39,7 @@ def test_all_market_returns_both_exchanges_and_only_supported_a_shares() -> None
     growth = Security("SZ", "300001")
     plugin, reader = _start(client)
     try:
-        result = reader.read("all_a_shares", START.date(), END)
+        result = reader.read("all_a_shares", START.date(), START, END)
         assert result.status == "complete"
         assert result.members == (star, growth, Security("SZ", "000001"))
         assert [member.name for member in result.members] == ["科创样本", "创业样本", None]
@@ -82,10 +82,10 @@ def test_all_etfs_filters_by_directory_category_and_in_scope_etf_rules() -> None
     plugin, reader = _start(client)
     try:
         assert reader.strategies() == (
-            SourceStrategy("all_a_shares", "全市场（沪深普通 A 股）"),
-            SourceStrategy("all_etfs", "全市场（沪深场内 ETF）"),
+            SourceStrategy("all_a_shares", "全市场（沪深普通 A 股）", point_in_time=False),
+            SourceStrategy("all_etfs", "全市场（沪深场内 ETF）", point_in_time=False),
         )
-        result = reader.read("all_etfs", START.date(), END)
+        result = reader.read("all_etfs", START.date(), START - timedelta(hours=1), END)
         assert result.status == "complete"
         assert result.members == (
             Security("SH", "510300"),
@@ -116,7 +116,7 @@ def test_incomplete_market_and_stopped_request_return_no_members() -> None:
     ]
     plugin, reader = _start(client)
     try:
-        result = reader.read("all_a_shares", START.date(), END)
+        result = reader.read("all_a_shares", START.date(), START, END)
         assert result.status == "failed" and result.members == ()
         assert result.problem and result.problem.code == "read_failed"
         client.reset_mock()
@@ -128,7 +128,7 @@ def test_incomplete_market_and_stopped_request_return_no_members() -> None:
             (START.date(), START, None),
             (START.date() - timedelta(days=1), END, None),
         ):
-            assert cap.read("all_a_shares", day, deadline, stop=signal).status == "failed"
+            assert cap.read("all_a_shares", day, START, deadline, stop=signal).status == "failed"
         assert client.mock_calls == []
     finally:
         plugin.close()
@@ -179,11 +179,11 @@ def test_board_pages_use_declared_total_and_preserve_security_identity(
     plugin, reader = _start(client, "880472,880515")
     try:
         assert reader.strategies()[2:] == (
-            SourceStrategy("board:880472", "通达信板块 880472"),
-            SourceStrategy("board:880515", "通达信板块 880515"),
+            SourceStrategy("board:880472", "通达信板块 880472", point_in_time=False),
+            SourceStrategy("board:880515", "通达信板块 880515", point_in_time=False),
         )
         upstream.assert_not_called()
-        result = reader.read("board:880472", START.date(), END)
+        result = reader.read("board:880472", START.date(), START, END)
         if missing_page:
             assert result.status == "failed" and result.members == ()
         else:

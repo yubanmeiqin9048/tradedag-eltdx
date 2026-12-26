@@ -10,7 +10,15 @@ from typing import Any, Literal
 from app.plugin_api import (
     Bar,
     BookLevel,
+    CapitalChanges,
     Clock,
+    CorporateAction,
+    HistoricalDailyBar,
+    HistoricalDailyBars,
+    HistoricalDayFacts,
+    HistoricalIntraday,
+    HistoricalMinuteBar,
+    HistoricalTrades,
     History,
     InputSpec,
     LimitEvent,
@@ -83,6 +91,9 @@ _CHINEXT_LIMIT_REFORM_DATE = date(2020, 8, 24)
 _RISK_WARNING_LIMIT_REFORM_DATE = date(2026, 7, 6)
 _RISK_WARNING_NAME_PREFIXES = ("ST", "*ST")
 _UNPRICED_NAME_PREFIXES = ("N", "C", "S")
+_SHARE_CHANGE_CATEGORIES = frozenset({2, 3, 5, 7, 8, 9, 10})
+_ONE_MINUTE_MAX_PAGES = 30
+_ONE_MINUTE_WINDOW_CALENDAR_DAYS = 90
 
 
 def _indexed(records: Any) -> dict[Security, Any]:
@@ -157,6 +168,107 @@ def _parse_positive_decimal(value: Any, quantum: Decimal) -> Decimal | None:
         return None
     quantized = _quantize(decimal_value, quantum)
     return quantized if quantized > 0 else None
+
+
+def _non_negative_decimal(value: Any) -> Decimal:
+    parsed = number(value)
+    if parsed is None or not parsed.is_finite() or parsed < 0:
+        raise ValueError("除权除息字段必须为非负有限数值。")
+    return parsed
+
+
+def _optional_positive_decimal(value: Any) -> Decimal | None:
+    parsed = number(value)
+    if parsed is None:
+        return None
+    if not parsed.is_finite() or parsed < 0:
+        raise ValueError("股本变动字段不能为负或非有限数值。")
+    return parsed if parsed > 0 else None
+
+
+def _milli_price(milli: Any, fallback: Any, tick: Decimal) -> Decimal | None:
+    if type(milli) is int:
+        if milli <= 0:
+            return None
+        quantized = _quantize(Decimal(milli) / Decimal(1000), tick)
+        return quantized if quantized > 0 else None
+    return _parse_positive_decimal(fallback, tick)
+
+
+def _bar_date(raw: Any) -> date:
+    timestamp = raw.time
+    if isinstance(timestamp, datetime):
+        return timestamp.astimezone(BEIJING).date() if timestamp.tzinfo is not None else timestamp.date()
+    raise ValueError("K 线记录缺少有效时间戳。")
+
+
+def _historical_daily_bar(raw: Any, trading_date: date, tick: Decimal, *, index_mode: bool) -> HistoricalDailyBar:
+    open_p = _milli_price(getattr(raw, "open_price_milli", None), getattr(raw, "open", None), tick)
+    high_p = _milli_price(getattr(raw, "high_price_milli", None), getattr(raw, "high", None), tick)
+    low_p = _milli_price(getattr(raw, "low_price_milli", None), getattr(raw, "low", None), tick)
+    close_p = _milli_price(getattr(raw, "close_price_milli", None), getattr(raw, "close", None), tick)
+    if open_p is None or high_p is None or low_p is None or close_p is None or low_p > high_p:
+        raise ValueError("历史日线价格无效。")
+    lots = number(getattr(raw, "volume_lots", None))
+    if lots is not None and (not lots.is_finite() or lots < 0):
+        raise ValueError("历史日线成交量无效。")
+    volume_shares = None if index_mode or lots is None else lots * 100
+    amount = number(getattr(raw, "amount", None))
+    if amount is not None and (not amount.is_finite() or amount < 0):
+        raise ValueError("历史日线成交额无效。")
+    return HistoricalDailyBar(trading_date, open_p, high_p, low_p, close_p, volume_shares, amount)
+
+
+def _historical_minute_bar(
+    raw: Any,
+    start: datetime,
+    end: datetime,
+    tick: Decimal,
+    *,
+    index_mode: bool,
+) -> HistoricalMinuteBar:
+    open_p = _milli_price(getattr(raw, "open_price_milli", None), getattr(raw, "open", None), tick)
+    high_p = _milli_price(getattr(raw, "high_price_milli", None), getattr(raw, "high", None), tick)
+    low_p = _milli_price(getattr(raw, "low_price_milli", None), getattr(raw, "low", None), tick)
+    close_p = _milli_price(getattr(raw, "close_price_milli", None), getattr(raw, "close", None), tick)
+    if open_p is None or high_p is None or low_p is None or close_p is None or low_p > high_p:
+        raise ValueError("分钟 K 线价格无效。")
+    lots = number(getattr(raw, "volume_lots", None))
+    if lots is not None and (not lots.is_finite() or lots < 0):
+        raise ValueError("分钟 K 线成交量无效。")
+    volume_shares = None if index_mode or lots is None else lots * 100
+    amount = number(getattr(raw, "amount", None))
+    if amount is not None and (not amount.is_finite() or amount < 0):
+        raise ValueError("分钟 K 线成交额无效。")
+    return HistoricalMinuteBar(start, end, open_p, high_p, low_p, close_p, volume_shares, amount)
+
+
+def _minute_point_interval(point: Any, trading_date: date) -> tuple[datetime, datetime]:
+    label = getattr(point, "time_label", None)
+    point_time = getattr(point, "time", None)
+    if isinstance(label, str) and len(label) == 5 and label[2] == ":" and label[:2].isdigit() and label[3:].isdigit():
+        hour, minute = int(label[:2]), int(label[3:])
+        end = datetime(trading_date.year, trading_date.month, trading_date.day, hour, minute, tzinfo=BEIJING)
+        if isinstance(point_time, datetime):
+            local = (
+                point_time.astimezone(BEIJING) if point_time.tzinfo is not None else point_time.replace(tzinfo=BEIJING)
+            )
+            if local.date() != trading_date or (local.hour, local.minute) != (hour, minute):
+                raise ValueError("历史分时点位时间与交易日不符。")
+    elif isinstance(point_time, datetime):
+        local = point_time.astimezone(BEIJING) if point_time.tzinfo is not None else point_time.replace(tzinfo=BEIJING)
+        if local.date() != trading_date:
+            raise ValueError("历史分时点位日期与交易日不符。")
+        end = local.replace(second=0, microsecond=0)
+    else:
+        raise ValueError("历史分时点位缺少有效时间。")
+    start = end - timedelta(minutes=1)
+    for session_start, session_end in ((time(9, 30), time(11, 30)), (time(13, 0), time(15, 0))):
+        if datetime.combine(trading_date, session_start, BEIJING) <= start and end <= datetime.combine(
+            trading_date, session_end, BEIJING
+        ):
+            return start, end
+    raise ValueError("历史分时点位超出交易时段。")
 
 
 def _ratio(security: Security, name: str | None, ordinary: bool | None, day: date, *, historical: bool) -> int | None:
@@ -1389,3 +1501,360 @@ class EltdxMarketCapability(MarketCapability):
             return History(Security(security.market, security.code), spec, evidence, tuple(rows))
 
         return self._slot.run(deadline, collect, stop=stop)
+
+    def _intraday_from_1m_bars(
+        self,
+        ident: Security,
+        code: str,
+        trading_date: date,
+        tick: Decimal,
+        *,
+        index_mode: bool,
+        budget: Budget,
+    ) -> HistoricalIntraday | None:
+        day_bars: list[HistoricalMinuteBar] = []
+        seen_starts: set[datetime] = set()
+        seen_newer = False
+        seen_older = False
+        prev_close: Decimal | None = None
+        first_raw: Any = None
+        offset = 0
+        for _ in range(_ONE_MINUTE_MAX_PAGES):
+            page = budget.read(
+                lambda start=offset: self._client.bars.get(
+                    code,
+                    period="1m",
+                    adjust="none",
+                    start=start,
+                    count=800,
+                    all_pages=False,
+                    bar_time="start",
+                )
+            )
+            check_identity(page, ident)
+            if not page.bars:
+                break
+            for raw in reversed(page.bars):
+                start, end = _interval(raw, "1m")
+                bar_day = start.date()
+                if bar_day > trading_date:
+                    seen_newer = True
+                    continue
+                if bar_day == trading_date:
+                    if start in seen_starts:
+                        raise Rejected(Problem("read_failed", "1 分钟 K 线时间重复。", subject=ident))
+                    seen_starts.add(start)
+                    day_bars.append(_historical_minute_bar(raw, start, end, tick, index_mode=index_mode))
+                    first_raw = raw
+                    continue
+                seen_older = True
+                prev_close = _milli_price(getattr(raw, "close_price_milli", None), getattr(raw, "close", None), tick)
+                break
+            if seen_older:
+                break
+            earliest_day = _interval(page.bars[0], "1m")[0].date()
+            if not day_bars and (earliest_day - trading_date).days > _ONE_MINUTE_WINDOW_CALENDAR_DAYS:
+                break
+            if len(page.bars) < 800:
+                break
+            offset += len(page.bars)
+
+        if day_bars:
+            day_bars.reverse()
+            if prev_close is None and first_raw is not None:
+                prev_close = _milli_price(getattr(first_raw, "last_close_price_milli", None), None, tick)
+            return HistoricalIntraday(
+                ident,
+                trading_date,
+                self._stamp(),
+                "ohlc",
+                prev_close,
+                day_bars[0].open,
+                tuple(day_bars),
+            )
+        if seen_newer and seen_older:
+            return HistoricalIntraday(ident, trading_date, self._stamp(), "ohlc", prev_close, None, ())
+        return None
+
+    def _intraday_from_minutes_history(
+        self,
+        ident: Security,
+        code: str,
+        trading_date: date,
+        tick: Decimal,
+        *,
+        index_mode: bool,
+        budget: Budget,
+    ) -> HistoricalIntraday:
+        series = budget.read(lambda: self._client.minutes.history(code, trading_date))
+        if series is None:
+            raise Rejected(Problem("read_failed", "历史分时响应为空。", subject=ident))
+        check_identity(series, ident)
+        series_day = _date_value(getattr(series, "trading_date", None))
+        if series_day != trading_date:
+            raise Rejected(Problem("read_failed", "历史分时返回交易日与请求日期不符。", subject=ident))
+        prev_close = _parse_positive_decimal(getattr(series, "prev_close", None), tick)
+        raw_open = _parse_positive_decimal(getattr(series, "open_price", None), tick)
+        points = getattr(series, "points", ())
+        if not points:
+            return HistoricalIntraday(ident, trading_date, self._stamp(), "tick_series", prev_close, None, ())
+        if not index_mode:
+            volumes = [getattr(point, "volume", None) for point in points]
+            for volume in volumes:
+                if volume is not None and (type(volume) is not int or volume < 0):
+                    raise ValueError("历史分时成交量格式无效。")
+            non_null_volumes = [volume for volume in volumes if volume is not None]
+            if non_null_volumes and all(volume == 0 for volume in non_null_volumes):
+                return HistoricalIntraday(ident, trading_date, self._stamp(), "tick_series", prev_close, None, ())
+
+        bars: list[HistoricalMinuteBar] = []
+        seen_starts: set[datetime] = set()
+        for point in points:
+            start, end = _minute_point_interval(point, trading_date)
+            if start in seen_starts:
+                raise ValueError("历史分时点位时间重复。")
+            seen_starts.add(start)
+            price = _milli_price(getattr(point, "price_milli", None), getattr(point, "price", None), tick)
+            if price is None:
+                continue
+            if index_mode:
+                volume_shares: Decimal | None = None
+                amount: Decimal | None = None
+            else:
+                raw_vol = getattr(point, "volume", None)
+                if raw_vol is None:
+                    volume_shares = None
+                    amount = None
+                else:
+                    volume_shares = Decimal(raw_vol) * 100
+                    amount = _quantize(price * volume_shares, _CENT)
+            bars.append(HistoricalMinuteBar(start, end, price, price, price, price, volume_shares, amount))
+        bars.sort(key=lambda item: item.start)
+        if not bars:
+            return HistoricalIntraday(ident, trading_date, self._stamp(), "tick_series", prev_close, None, ())
+        open_price = raw_open if raw_open is not None else bars[0].open
+        return HistoricalIntraday(
+            ident, trading_date, self._stamp(), "tick_series", prev_close, open_price, tuple(bars)
+        )
+
+    def intraday_bars(
+        self,
+        security: Security,
+        trading_date: date,
+        deadline: datetime,
+        *,
+        stop: StopSignal | None = None,
+    ) -> HistoricalIntraday:
+        """
+        读取指定证券单个历史交易日的升序 1 分钟序列；近期窗口优先读取原生 1 分钟 OHLC K 线，
+        远期自动回退至按日 240 点历史分时接口，停牌或无交易日返回合法空序列。
+
+        :param security: 目标沪深标的范围证券或参考指数身份。
+        :param trading_date: 目标历史交易日（北京时间自然日）。
+        :param deadline: 本次读取的绝对截止时点。
+        :param stop: 可选协作停止信号。
+        :return: 单日历史 1 分钟序列对象。
+        :raises Rejected: 超时、日期不符、证券不受支持或上游失败时抛出。
+        """
+        code = market_symbol(security)
+        ident = Security(security.market, security.code)
+        tick = price_tick(ident)
+        index_mode = is_index_security(ident)
+
+        def collect(budget: Budget) -> HistoricalIntraday:
+            self._preload_directory(ident, budget)
+            recent = self._intraday_from_1m_bars(ident, code, trading_date, tick, index_mode=index_mode, budget=budget)
+            if recent is not None:
+                return recent
+            return self._intraday_from_minutes_history(
+                ident, code, trading_date, tick, index_mode=index_mode, budget=budget
+            )
+
+        return self._slot.run(deadline, collect, stop=stop)
+
+    def _preload_directory(self, security: Security, budget: Budget) -> None:
+        day = self.clock.now().astimezone(BEIJING).date()
+        try:
+            self._security_info(security, day, budget)
+        except _DirectoryInvalid as exc:
+            raise Rejected(exc.problem) from None
+
+    def daily_bars_range(
+        self,
+        security: Security,
+        start_date: date,
+        end_date: date,
+        deadline: datetime,
+        *,
+        stop: StopSignal | None = None,
+    ) -> HistoricalDailyBars:
+        """
+        分页读取指定证券在 `[start_date, end_date]` 区间（含起止日）的不复权历史日线，升序返回；
+        普通 A 股无在市日线时自动尝试读取退市证券历史日线。
+
+        :param security: 目标沪深标的范围证券或参考指数身份。
+        :param start_date: 区间起始交易日（含）。
+        :param end_date: 区间结束交易日（含）。
+        :param deadline: 本次读取的绝对截止时点。
+        :param stop: 可选协作停止信号。
+        :return: 不复权历史日线区间对象。
+        :raises Rejected: 区间非法、超时、证券不受支持或上游失败时抛出。
+        """
+        code = market_symbol(security)
+        ident = Security(security.market, security.code)
+        if start_date > end_date:
+            raise Rejected(Problem("invalid", "历史日线起止日期无效。", subject=ident))
+        tick = price_tick(ident)
+        index_mode = is_index_security(ident)
+
+        def collect(budget: Budget) -> HistoricalDailyBars:
+            self._preload_directory(ident, budget)
+            collected: dict[date, HistoricalDailyBar] = {}
+            offset = 0
+            total_fetched = 0
+            while True:
+                page = budget.read(
+                    lambda start=offset: self._client.bars.get(
+                        code,
+                        period="day",
+                        adjust="none",
+                        start=start,
+                        count=800,
+                        all_pages=False,
+                        bar_time="start",
+                    )
+                )
+                check_identity(page, ident)
+                if not page.bars:
+                    break
+                total_fetched += len(page.bars)
+                reached_before_start = False
+                for raw in reversed(page.bars):
+                    day = _bar_date(raw)
+                    if day < start_date:
+                        reached_before_start = True
+                        break
+                    if day <= end_date:
+                        if day in collected:
+                            raise Rejected(Problem("read_failed", "历史日线日期重复。", subject=ident))
+                        collected[day] = _historical_daily_bar(raw, day, tick, index_mode=index_mode)
+                if reached_before_start or len(page.bars) < 800:
+                    break
+                offset += len(page.bars)
+
+            delisted = False
+            if not collected and total_fetched == 0 and is_ordinary_stock(ident):
+                page = budget.read(lambda: self._client.delisted_bars.get(ident.code, period="day", all_pages=True))
+                check_identity(page, ident)
+                if page.bars:
+                    delisted = True
+                    for raw in page.bars:
+                        day = _bar_date(raw)
+                        if start_date <= day <= end_date:
+                            if day in collected:
+                                raise Rejected(Problem("read_failed", "退市历史日线日期重复。", subject=ident))
+                            collected[day] = _historical_daily_bar(raw, day, tick, index_mode=False)
+
+            ordered = tuple(collected[day] for day in sorted(collected))
+            return HistoricalDailyBars(ident, start_date, end_date, self._stamp(), ordered, delisted=delisted)
+
+        return self._slot.run(deadline, collect, stop=stop)
+
+    def capital_changes(
+        self,
+        security: Security,
+        deadline: datetime,
+        *,
+        stop: StopSignal | None = None,
+    ) -> CapitalChanges:
+        """
+        读取指定证券按生效除权日升序排列的除权除息与股本变动记录；参考指数返回空集合。
+
+        :param security: 目标沪深标的范围证券或参考指数身份。
+        :param deadline: 本次读取的绝对截止时点。
+        :param stop: 可选协作停止信号。
+        :return: 除权除息与股本变动记录集合。
+        :raises Rejected: 超时、证券不受支持或上游失败时抛出。
+        """
+        code = market_symbol(security)
+        ident = Security(security.market, security.code)
+        if is_index_security(ident):
+            if (stop is not None and stop.is_set()) or deadline <= self.clock.now():
+                raise Rejected(Problem("timeout", "数据读取已截止。"))
+            return CapitalChanges(ident, self._stamp(), ())
+
+        def collect(budget: Budget) -> CapitalChanges:
+            changes = budget.read(lambda: self._client.corporate.capital_changes(code))
+            if changes is None:
+                raise Rejected(Problem("read_failed", "除权除息响应为空。", subject=ident))
+            check_identity(changes, ident)
+            actions: list[CorporateAction] = []
+            for row in changes.records:
+                category = getattr(row, "category_raw", None)
+                if category != 1 and category not in _SHARE_CHANGE_CATEGORIES:
+                    continue
+                check_identity(row, ident)
+                ex_date = _date_value(getattr(row, "date", None))
+                if ex_date is None:
+                    raise ValueError("除权除息或股本变动记录缺少生效日期。")
+                if category == 1:
+                    actions.append(
+                        CorporateAction(
+                            ex_date=ex_date,
+                            cash_dividend_per_10=_non_negative_decimal(getattr(row, "c1_value", None)),
+                            bonus_shares_per_10=_non_negative_decimal(getattr(row, "c3_value", None)),
+                            rights_shares_per_10=_non_negative_decimal(getattr(row, "c4_value", None)),
+                            rights_price=_non_negative_decimal(getattr(row, "c2_value", None)),
+                        )
+                    )
+                else:
+                    circulating = _optional_positive_decimal(getattr(row, "c3_value", None))
+                    total = _optional_positive_decimal(getattr(row, "c4_value", None))
+                    if circulating is None and total is None:
+                        continue
+                    actions.append(
+                        CorporateAction(
+                            ex_date=ex_date,
+                            circulating_shares_after=circulating,
+                            total_shares_after=total,
+                        )
+                    )
+            actions.sort(key=lambda item: item.ex_date)
+            return CapitalChanges(ident, self._stamp(), tuple(actions))
+
+        return self._slot.run(deadline, collect, stop=stop)
+
+    def historical_trades(
+        self,
+        security: Security,
+        trading_date: date,
+        deadline: datetime,
+        *,
+        stop: StopSignal | None = None,
+    ) -> HistoricalTrades:
+        """
+        按需读取指定证券单个历史交易日的全天历史分笔成交明细；当前版本暂未接入，返回标准缺失问题。
+        """
+        market_symbol(security)
+        raise Rejected(
+            Problem(
+                "missing_input",
+                "当前行情来源暂未提供历史分笔成交明细。",
+                subject=Security(security.market, security.code),
+            )
+        )
+
+    def historical_day_facts(
+        self,
+        securities: tuple[Security, ...],
+        trading_date: date,
+        deadline: datetime,
+        *,
+        stop: StopSignal | None = None,
+    ) -> dict[Security, HistoricalDayFacts | Problem]:
+        """
+        批量读取指定历史交易日的可选逐日增强事实；当前版本暂未接入，返回空字典。
+        """
+        for security in securities:
+            market_symbol(security)
+        return {}
