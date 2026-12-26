@@ -3,7 +3,7 @@ from decimal import Decimal
 from types import SimpleNamespace as Row
 
 import pytest
-from app.plugin_api import Rejected
+from app.plugin_api import Rejected, Security
 from helpers import END, START, STOCK, Clock, bar, open_capability, record, sdk
 
 SESSIONS = tuple(date(2026, 11, n) for n in (11, 12, 13, 16, 17, 18, 19))
@@ -99,5 +99,38 @@ def test_capital_transport_failure_cannot_be_treated_as_an_empty_event_list():
             cap.closing_limits(STOCK, (DAY,), SESSIONS, START, END)
         assert exc.value.problem.code == "read_failed"
         client.bars.get.assert_not_called()
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize(
+    "etf",
+    [
+        Security("SH", "510300"),
+        Security("SH", "588000"),
+        Security("SZ", "158000"),
+        Security("SZ", "159915"),
+    ],
+)
+def test_closing_limits_returns_none_for_etf_without_guessing_or_querying_upstream(etf: Security) -> None:
+    client = _client()
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        assert cap.closing_limits(etf, (DAY,), SESSIONS, START, END) is None
+        client.codes.list.assert_not_called()
+        client.corporate.finance_batch.assert_not_called()
+        client.corporate.capital_changes.assert_not_called()
+        client.bars.get.assert_not_called()
+    finally:
+        plugin.close()
+
+
+def test_closing_limits_rejects_out_of_scope_primary_market_etf_code() -> None:
+    client = _client()
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        with pytest.raises(Rejected) as exc:
+            cap.closing_limits(Security("SH", "510301"), (DAY,), SESSIONS, START, END)
+        assert exc.value.problem.code == "unsupported"
     finally:
         plugin.close()

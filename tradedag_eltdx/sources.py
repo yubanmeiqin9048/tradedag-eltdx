@@ -2,15 +2,16 @@ from collections.abc import Callable
 from datetime import date, datetime
 from itertools import cycle
 from struct import unpack_from
-from typing import Any
+from typing import Any, Literal
 
-from app.plugin_api import Clock, Problem, Rejected, Security, market_for
+from app.plugin_api import Clock, Problem, Rejected, Security, etf_market_for, market_for, stock_market_for
 from app.plugin_api.sources import ObservedMember, SourceObservation, SourcesCapability, SourceStrategy, StopSignal
 
 from .transport import Budget, RequestSlot
 from .values import BEIJING
 
 _ALL_A_SHARES = SourceStrategy("all_a_shares", "全市场（沪深普通 A 股）")
+_ALL_ETFS = SourceStrategy("all_etfs", "全市场（沪深场内 ETF）")
 _BOARD_MARKETS = {0: "SZ", 1: "SH"}
 _BOARD_PAGE_SIZE = 80
 _CODE_PAGE_SIZE = 1600
@@ -85,6 +86,7 @@ class EltdxSourcesCapability(SourcesCapability):
         self._boards = {f"board:{code}": code for code in board_codes}
         self._strategies = (
             _ALL_A_SHARES,
+            _ALL_ETFS,
             *(SourceStrategy(strategy_id, f"通达信板块 {code}") for strategy_id, code in self._boards.items()),
         )
         self._board_reader = board_reader
@@ -95,7 +97,13 @@ class EltdxSourcesCapability(SourcesCapability):
         """
         return self._strategies
 
-    def _market_members(self, budget: Budget) -> tuple[Security, ...]:
+    def _market_members(
+        self,
+        budget: Budget,
+        *,
+        category: str,
+        market_lookup: Callable[[str], Literal["SH", "SZ"] | None],
+    ) -> tuple[Security, ...]:
         members: list[Security] = []
         for exchange in ("sh", "sz"):
             total = budget.read(lambda exchange=exchange: self._client.codes.count(exchange))
@@ -116,8 +124,8 @@ class EltdxSourcesCapability(SourcesCapability):
                     if row.exchange != exchange or not isinstance(code, str) or not code or code in seen:
                         raise ValueError("证券代码表包含无效或重复的证券。")
                     seen.add(code)
-                    market = market_for(code)
-                    if row.category == "a_share" and market is not None and market.lower() == exchange:
+                    market = market_lookup(code)
+                    if row.category == category and market is not None and market.lower() == exchange:
                         members.append(Security(market, code, name=row.name))
         return tuple(members)
 
@@ -138,7 +146,13 @@ class EltdxSourcesCapability(SourcesCapability):
         board = self._boards.get(strategy_id)
         board_reader = self._board_reader
         if strategy_id == _ALL_A_SHARES.strategy_id:
-            collect = self._market_members
+
+            def collect(budget: Budget) -> tuple[Security, ...]:
+                return self._market_members(budget, category="a_share", market_lookup=stock_market_for)
+        elif strategy_id == _ALL_ETFS.strategy_id:
+
+            def collect(budget: Budget) -> tuple[Security, ...]:
+                return self._market_members(budget, category="etf", market_lookup=etf_market_for)
         elif board is not None and board_reader is not None:
 
             def collect(budget: Budget) -> tuple[Security, ...]:
