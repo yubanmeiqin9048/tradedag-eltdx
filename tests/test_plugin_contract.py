@@ -96,7 +96,7 @@ def test_plugin_metadata_and_config_validation() -> None:
 
         assert manifest.plugin_id == "eltdx"
         assert manifest.name == "Eltdx 行情与选股"
-        assert manifest.version == "2.0.0"
+        assert manifest.version == "3.0.0"
         assert manifest.framework_version == FRAMEWORK_VERSION == 2
         assert manifest.requires_python == ">=3.14"
         assert dict(manifest.capabilities) == CAPABILITY_VERSIONS
@@ -309,8 +309,8 @@ def test_combined_market_and_sources_reload_isolates_instances_and_drains_old_sl
 
             old_quote = old_market.quote(STOCK, END)
             old_history = old_market.history(STOCK, InputSpec("day", "none", False, 1), START, END)
-            old_all = old_sources.read("all_a_shares", START.date(), END)
-            old_board = old_sources.read("board:880472", START.date(), END)
+            old_all = old_sources.read("all_a_shares", START.date(), START, END)
+            old_board = old_sources.read("board:880472", START.date(), START, END)
             assert (old_quote.security.name, old_quote.last, old_quote.stamp.source) == (
                 "旧名称",
                 Decimal("8.4"),
@@ -357,16 +357,16 @@ def test_combined_market_and_sources_reload_isolates_instances_and_drains_old_sl
                     assert isinstance(new_market, MarketCapability)
                     assert isinstance(new_sources, SourcesCapability)
                     assert new_sources.strategies() == (
-                        SourceStrategy("all_a_shares", "全市场（沪深普通 A 股）"),
-                        SourceStrategy("all_etfs", "全市场（沪深场内 ETF）"),
-                        SourceStrategy("board:880515", "通达信板块 880515"),
+                        SourceStrategy("all_a_shares", "全市场（沪深普通 A 股）", point_in_time=False),
+                        SourceStrategy("all_etfs", "全市场（沪深场内 ETF）", point_in_time=False),
+                        SourceStrategy("board:880515", "通达信板块 880515", point_in_time=False),
                     )
-                    assert new_sources.read("board:880472", START.date(), END).status == "failed"
+                    assert new_sources.read("board:880472", START.date(), START, END).status == "failed"
 
                     new_quote = new_market.quote(STOCK, END)
                     new_history = new_market.history(STOCK, InputSpec("day", "none", False, 1), START, END)
-                    new_all = new_sources.read("all_a_shares", START.date(), END)
-                    new_board = new_sources.read("board:880515", START.date(), END)
+                    new_all = new_sources.read("all_a_shares", START.date(), START, END)
+                    new_board = new_sources.read("board:880515", START.date(), START, END)
                     assert (new_quote.security.name, new_quote.last, new_quote.stamp.source) == (
                         "新名称",
                         Decimal("12.5"),
