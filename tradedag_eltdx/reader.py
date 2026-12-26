@@ -66,6 +66,9 @@ def _validate_directory_row(security: Security, row: Any) -> None:
 _FINANCE_FIELDS = {"circulating_shares", "total_shares", "listing_date"}
 _DIRECTORY_INFO_FIELDS = {"name", "ordinary_a_share", "exchange_traded_etf", "t_plus_zero"}
 _LIMIT_FIELDS = {"upper_limit", "lower_limit"}
+_AUCTION_UNMATCHED_FIELDS = {"auction_unmatched_shares", "auction_unmatched_ratio"}
+_OPEN_AUCTION_START_SECONDS = 9 * 3600 + 15 * 60
+_OPEN_AUCTION_END_SECONDS = 9 * 3600 + 26 * 60
 _ADJUST = {"none": "none", "forward": "qfq", "backward": "hfq"}
 _CENT = Decimal("0.01")
 _IOPV_QUANT = Decimal("0.0001")
@@ -94,6 +97,14 @@ def _limit_read_problems(security: Security) -> list[Problem]:
     return [
         Problem("read_failed", "涨跌停边界读取失败。", subject=security, field=field)
         for field in ("upper_limit", "lower_limit")
+    ]
+
+
+def _auction_unmatched_read_problems(security: Security, requested: set[str]) -> list[Problem]:
+    return [
+        Problem("read_failed", "开盘集合竞价未匹配数据读取失败。", subject=security, field=field)
+        for field in ("auction_unmatched_shares", "auction_unmatched_ratio")
+        if field in requested
     ]
 
 
@@ -901,8 +912,10 @@ class EltdxMarketCapability(MarketCapability):
         stop: StopSignal | None = None,
     ) -> dict[Security, Quote | Problem]:
         """
-        按每批最多 80 只证券批量读取快照，不读五档；请求字段包含 `"iopv"` 时按需批量读取在围场内 ETF 的实时参考净值。
-        单个证券缺失逐项返回 `Problem("missing_input")`，`upper_limit`/`lower_limit`/`iopv` 读取失败时保留其余报价字段并附加字段级 `Problem("read_failed", field=...)`；公共读取失败或超时抛 Rejected。
+        按每批最多 80 只证券批量读取快照，不读五档；请求字段包含 `"iopv"` 时按需批量读取在围场内 ETF 的实时参考净值，
+        包含 `"auction_unmatched_shares"` 或 `"auction_unmatched_ratio"` 时于 09:25 后按需读取开盘集合竞价末点未匹配净量与未匹配比。
+        单个证券缺失逐项返回 `Problem("missing_input")`，`upper_limit`/`lower_limit`/`iopv`/开盘竞价未匹配字段读取失败时
+        保留其余报价字段并附加字段级 `Problem("read_failed", field=...)`；公共读取失败或超时抛 Rejected。
 
         :param securities: 目标证券元组。
         :param deadline: 本次读取的绝对截止时点。
@@ -918,6 +931,7 @@ class EltdxMarketCapability(MarketCapability):
             return {}
         limits = bool(set(fields) & _LIMIT_FIELDS)
         need_iopv = "iopv" in fields
+        unmatched_fields = _AUCTION_UNMATCHED_FIELDS.intersection(fields)
 
         def collect(budget: Budget) -> dict[Security, Quote | Problem]:
             day = self.clock.now().astimezone(BEIJING).date()
@@ -997,6 +1011,22 @@ class EltdxMarketCapability(MarketCapability):
                                 auction_price=quote.open,
                                 auction_amount=number(getattr(records[security], "open_amount_yuan", None)),
                             )
+                    if unmatched_fields and received_at.astimezone(BEIJING).time() >= time(9, 25):
+                        unmatched_shares, unmatched_ratio, unmatched_failed = self._read_open_auction_imbalance(
+                            security, day, received_at, budget
+                        )
+                        if unmatched_failed:
+                            quote = replace(
+                                quote,
+                                problems=quote.problems
+                                + tuple(_auction_unmatched_read_problems(security, unmatched_fields)),
+                            )
+                        elif unmatched_shares is not None or unmatched_ratio is not None:
+                            quote = replace(
+                                quote,
+                                auction_unmatched_shares=unmatched_shares,
+                                auction_unmatched_ratio=unmatched_ratio,
+                            )
                     if "main_net_inflow" in fields and received_at.astimezone(BEIJING).time() >= time(9, 30):
                         flow = budget.read(lambda code=code: self._client.money_flow.daily(code))
                         if getattr(flow, "full_code", None) == symbol(security):
@@ -1012,6 +1042,47 @@ class EltdxMarketCapability(MarketCapability):
             return result
 
         return self._slot.run(deadline, collect, stop=stop)
+
+    def _read_open_auction_imbalance(
+        self, security: Security, day: date, received_at: datetime, budget: Budget
+    ) -> tuple[Decimal | None, Decimal | None, bool]:
+        code = symbol(security)
+        try:
+            series = budget.read(lambda code=code: self._client.auctions.series(code))
+            if series is None:
+                raise ValueError("开盘集合竞价明细响应为空。")
+            check_identity(series, security)
+            points = getattr(series, "points", None)
+            if points is None:
+                raise ValueError("开盘集合竞价明细缺少点位序列。")
+            series_day = getattr(series, "trading_date", None)
+            if series_day not in (None, day):
+                return None, None, False
+            if series_day is None and self._session_date(day, budget) != day:
+                return None, None, False
+            now_bj = received_at.astimezone(BEIJING)
+            now_seconds = now_bj.hour * 3600 + now_bj.minute * 60 + now_bj.second
+            if any(type(sec := getattr(pt, "time_seconds", None)) is int and sec > now_seconds + 60 for pt in points):
+                return None, None, False
+            morning_points = [
+                pt
+                for pt in points
+                if type(sec := getattr(pt, "time_seconds", None)) is int
+                and _OPEN_AUCTION_START_SECONDS <= sec <= _OPEN_AUCTION_END_SECONDS
+            ]
+            if not morning_points:
+                return None, None, False
+            final_point = max(enumerate(morning_points), key=lambda pair: (pair[1].time_seconds, pair[0]))[1]
+            unmatched_lots = getattr(final_point, "unmatched_signed_raw", None)
+            matched_lots = getattr(final_point, "matched_volume", None)
+            if type(unmatched_lots) is not int or type(matched_lots) is not int or matched_lots < 0:
+                raise ValueError("开盘集合竞价未匹配字段格式无效。")
+            unmatched_shares = Decimal(unmatched_lots) * 100
+            unmatched_ratio = Decimal(unmatched_lots) / Decimal(matched_lots) if matched_lots > 0 else None
+            return unmatched_shares, unmatched_ratio, False
+        except self._soft_errors:
+            budget.remaining()
+            return None, None, True
 
     def _read_mac_field(
         self, securities: tuple[Security, ...], field: str, budget: Budget
