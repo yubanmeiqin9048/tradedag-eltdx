@@ -57,11 +57,19 @@ def sdk() -> Mock:
     return client
 
 
-def open_capability(clock: Clock, client: Any, *, mac_reader: Any = None) -> tuple[Any, MarketCapability]:
+def open_capability(
+    clock: Clock,
+    client: Any,
+    *,
+    mac_reader: Any = None,
+    belong_board_reader: Any = None,
+) -> tuple[Any, MarketCapability]:
     plugin_cls: Any = load_plugin(PLUGIN_DIR).plugin_class
     kwargs: dict[str, Any] = {"client": client}
     if mac_reader is not None:
         kwargs["mac_reader"] = mac_reader
+    if belong_board_reader is not None:
+        kwargs["belong_board_reader"] = belong_board_reader
     plugin = plugin_cls({"endpoint": ""}, PluginContext(clock=clock), **kwargs)
     plugin.start()
     cap = plugin.capability(MARKET_CAPABILITY_ID)

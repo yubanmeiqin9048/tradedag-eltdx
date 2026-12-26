@@ -1141,3 +1141,99 @@ def test_etf_special_limits_timeout_raises_timeout_instead_of_swallowing() -> No
         client.quotes.get_snapshots.assert_not_called()
     finally:
         plugin.close()
+
+
+def test_facts_many_reads_general_blocks_skips_indices_and_merges_industry() -> None:
+    client = sdk()
+    client.f10.stock_industry_rank.return_value = Row(ok=True, tables=[Row(rows=[{"hy_name": "银行"}])])
+    seen_targets: list[tuple[Security, ...]] = []
+
+    def fake_belong(secs: tuple[Security, ...], _budget: Any) -> dict[Security, frozenset[str]]:
+        seen_targets.append(secs)
+        return {
+            STOCK: frozenset({" 银行 ", "深股通", "人工智能", ""}),
+            SH_ETF: frozenset({"沪ETF", "宽基ETF"}),
+            SZ_159_ETF: frozenset(),
+        }
+
+    idx = Security("SH", "000300")
+    plugin, cap = open_capability(Clock(), client, belong_board_reader=fake_belong)
+    try:
+        res = cap.facts_many(
+            (STOCK, SH_ETF, SZ_159_ETF, idx),
+            END,
+            fields=("industry", "blocks"),
+        )
+        assert seen_targets == [(STOCK, SH_ETF, SZ_159_ETF)]
+        stock_entry = res[STOCK]
+        sh_etf_entry = res[SH_ETF]
+        sz_etf_entry = res[SZ_159_ETF]
+        idx_entry = res[idx]
+        assert isinstance(stock_entry, SecurityFacts)
+        assert stock_entry.industry == "银行"
+        assert stock_entry.blocks == frozenset({"银行", "深股通", "人工智能"})
+        assert isinstance(sh_etf_entry, SecurityFacts)
+        assert sh_etf_entry.blocks == frozenset({"沪ETF", "宽基ETF"})
+        assert isinstance(sz_etf_entry, SecurityFacts)
+        assert sz_etf_entry.blocks is None
+        assert isinstance(idx_entry, SecurityFacts)
+        assert idx_entry.blocks is None
+    finally:
+        plugin.close()
+
+
+def test_native_belong_board_reader_queries_symbol_belong_board_cmd(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+    import sys
+    import types
+
+    from app.plugin_api import load_plugin
+    from helpers import PLUGIN_DIR, load_transport_module
+
+    plugin_cls = load_plugin(PLUGIN_DIR).plugin_class
+    reader_mod = importlib.import_module(f"{plugin_cls.__module__.rsplit('.', 1)[0]}.reader")
+    transport_mod = load_transport_module()
+
+    executed: list[tuple[int, str]] = []
+
+    class FakeCmd:
+        def __init__(self, market: int, code: str) -> None:
+            self.market = market
+            self.code = code
+
+    class FakeConn:
+        def __init__(self, _host: str, _port: int, _timeout: float) -> None:
+            pass
+
+        def __enter__(self) -> Any:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            pass
+
+        def execute(self, cmd: FakeCmd) -> list[Any]:
+            executed.append((cmd.market, cmd.code))
+            if cmd.code == "000001":
+                return [Row(board_name="银行"), Row(board_name=" 人工智能 "), Row(board_name=" ")]
+            return []
+
+    fake_mac: Any = types.ModuleType("eltdx.mac")
+    fake_mac.MacConnection = FakeConn
+    fake_cmds: Any = types.ModuleType("eltdx.mac.commands")
+    fake_cmds.SymbolBelongBoardCmd = FakeCmd
+    fake_hosts: Any = types.ModuleType("eltdx.mac.hosts")
+    fake_hosts.MAC_HOSTS = ("127.0.0.1",)
+    fake_hosts.MAC_PORT = 7709
+    fake_pkg: Any = types.ModuleType("eltdx")
+    fake_pkg.mac = fake_mac
+
+    monkeypatch.setitem(sys.modules, "eltdx", fake_pkg)
+    monkeypatch.setitem(sys.modules, "eltdx.mac", fake_mac)
+    monkeypatch.setitem(sys.modules, "eltdx.mac.commands", fake_cmds)
+    monkeypatch.setitem(sys.modules, "eltdx.mac.hosts", fake_hosts)
+
+    reader = reader_mod.native_belong_board_reader()
+    budget = transport_mod.Budget(Clock(), END, 5.0, errors=transport_mod.EltdxErrorTypes())
+    result = reader((STOCK, SH_ETF), budget)
+    assert executed == [(0, "000001"), (1, "510300")]
+    assert result == {STOCK: frozenset({"银行", "人工智能"})}

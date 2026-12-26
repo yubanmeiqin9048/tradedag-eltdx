@@ -34,6 +34,7 @@ from .values import BEIJING, check_identity, make_stamp, market_symbol, number, 
 
 type Prices = tuple[Decimal | None, Decimal | None]
 type MacQuoteReader = Callable[[tuple[Security, ...], tuple[str, ...], Budget], dict[Security, dict[str, Any]]]
+type BelongBoardReader = Callable[[tuple[Security, ...], Budget], dict[Security, frozenset[str]]]
 
 
 @dataclass(frozen=True)
@@ -342,6 +343,47 @@ def native_mac_reader() -> MacQuoteReader:
     return read_mac
 
 
+def native_belong_board_reader() -> BelongBoardReader:
+    """
+    惰性加载 MAC 个股所属板块查询（0x1218），批量读取证券所属的行业、概念、风格、地区等板块名称集合。
+
+    :return: 按证券列表与预算查询所属板块名称集合的函数。
+    """
+    hosts = cycle(())
+    hosts_initialized = False
+
+    def read_blocks(securities: tuple[Security, ...], budget: Budget) -> dict[Security, frozenset[str]]:
+        nonlocal hosts, hosts_initialized
+        from eltdx import mac
+        from eltdx.mac.commands import SymbolBelongBoardCmd
+        from eltdx.mac.hosts import MAC_HOSTS, MAC_PORT
+
+        if not hosts_initialized:
+            hosts = cycle(MAC_HOSTS)
+            hosts_initialized = True
+        if not securities:
+            return {}
+
+        def collect() -> dict[Security, frozenset[str]]:
+            parsed: dict[Security, frozenset[str]] = {}
+            with mac.MacConnection(next(hosts), MAC_PORT, min(4.0, budget.remaining())) as connection:
+                for sec in securities:
+                    budget.remaining()
+                    rows = connection.execute(SymbolBelongBoardCmd(_MAC_MARKETS[sec.market], sec.code))
+                    names = frozenset(
+                        name
+                        for row in rows
+                        if isinstance(getattr(row, "board_name", None), str) and (name := row.board_name.strip())
+                    )
+                    if names:
+                        parsed[sec] = names
+            return parsed
+
+        return budget.read(collect)
+
+    return read_blocks
+
+
 class EltdxMarketCapability(MarketCapability):
     def __init__(
         self,
@@ -352,6 +394,7 @@ class EltdxMarketCapability(MarketCapability):
         source: str = "eltdx",
         errors: EltdxErrorTypes | None = None,
         mac_reader: MacQuoteReader | None = None,
+        belong_board_reader: BelongBoardReader | None = None,
     ) -> None:
         self.clock = clock
         self._client = client
@@ -367,6 +410,7 @@ class EltdxMarketCapability(MarketCapability):
         )
         self._slot = slot
         self._mac_reader = mac_reader
+        self._belong_board_reader = belong_board_reader
         self._directory: OrderedDict[tuple[str, date], dict[str, list[Any]]] = OrderedDict()
         self._special_limits_cache: OrderedDict[date, dict[Security, Prices]] = OrderedDict()
 
@@ -1088,6 +1132,7 @@ class EltdxMarketCapability(MarketCapability):
         need_directory = bool(field_set & _DIRECTORY_INFO_FIELDS)
         need_t0 = "t_plus_zero" in field_set
         need_industry = "industry" in field_set
+        need_blocks = "blocks" in field_set
 
         def collect(budget: Budget) -> dict[Security, SecurityFacts | Problem]:
             day = self.clock.now().astimezone(BEIJING).date()
@@ -1186,6 +1231,29 @@ class EltdxMarketCapability(MarketCapability):
                         stamp=evidence,
                         industry=str(row["hy_name"]).strip() or None,
                     )
+            if need_blocks:
+                block_targets = tuple(
+                    sec
+                    for sec, entry in result.items()
+                    if isinstance(entry, SecurityFacts) and not is_index_security(sec)
+                )
+                if block_targets:
+                    if self._belong_board_reader is None:
+                        raise Rejected(Problem("read_failed", "所属板块资料读取不可用。"))
+                    raw_blocks = self._belong_board_reader(block_targets, budget)
+                    for sec in block_targets:
+                        entry = result[sec]
+                        if not isinstance(entry, SecurityFacts):
+                            continue
+                        names = {
+                            name
+                            for item in raw_blocks.get(sec, frozenset())
+                            if isinstance(item, str) and (name := item.strip())
+                        }
+                        if entry.industry:
+                            names.add(entry.industry)
+                        if names:
+                            result[sec] = replace(entry, stamp=self._stamp(), blocks=frozenset(names))
             return result
 
         return self._slot.run(deadline, collect, stop=stop)
