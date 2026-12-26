@@ -18,7 +18,10 @@ from app.plugin_api import (
     HistoricalDayFacts,
     HistoricalIntraday,
     HistoricalMinuteBar,
+    HistoricalTradeKind,
     HistoricalTrades,
+    HistoricalTradeSide,
+    HistoricalTradeTick,
     History,
     InputSpec,
     LimitEvent,
@@ -94,6 +97,14 @@ _UNPRICED_NAME_PREFIXES = ("N", "C", "S")
 _SHARE_CHANGE_CATEGORIES = frozenset({2, 3, 5, 7, 8, 9, 10})
 _ONE_MINUTE_MAX_PAGES = 30
 _ONE_MINUTE_WINDOW_CALENDAR_DAYS = 90
+_TRADE_PAGE_SIZE = 1800
+_HISTORICAL_TRADES_MAX_PAGES = 100
+_OPENING_MATCH_MINUTE = 9 * 60 + 25
+_CLOSING_MATCH_MINUTE = 15 * 60
+_AFTER_HOURS_START_MINUTE = 15 * 60 + 5
+_AFTER_HOURS_END_MINUTE = 15 * 60 + 30
+_AUCTION_SNAPSHOT_STATUS = 8
+_AFTER_HOURS_FIXED_STATUS = 5
 
 
 def _indexed(records: Any) -> dict[Security, Any]:
@@ -269,6 +280,73 @@ def _minute_point_interval(point: Any, trading_date: date) -> tuple[datetime, da
         ):
             return start, end
     raise ValueError("历史分时点位超出交易时段。")
+
+
+def _trade_kind(time_minutes: int, status_raw: int) -> HistoricalTradeKind:
+    if time_minutes == _OPENING_MATCH_MINUTE:
+        return "opening_match"
+    if status_raw == _AFTER_HOURS_FIXED_STATUS or _AFTER_HOURS_START_MINUTE <= time_minutes <= _AFTER_HOURS_END_MINUTE:
+        return "after_hours_fixed"
+    if time_minutes == _CLOSING_MATCH_MINUTE:
+        return "closing_match"
+    return "continuous"
+
+
+def _trade_side(status_raw: int) -> HistoricalTradeSide:
+    if status_raw == 0:
+        return "buy"
+    if status_raw == 1:
+        return "sell"
+    return "neutral"
+
+
+def _decode_trade_batch_pages(pages: list[Any], trading_date: date, tick: Decimal) -> tuple[HistoricalTradeTick, ...]:
+    ticks: list[HistoricalTradeTick] = []
+    for page in reversed(pages):
+        count = page.count
+        time_minutes_col = page.column("time_minutes")
+        price_acc_raw_col = page.column("price_acc_raw")
+        volume_col = page.column("volume")
+        status_raw_col = page.column("status_raw")
+        event_kind_col = page.column("event_kind")
+        if len(time_minutes_col) != count:
+            raise ValueError("历史分笔列长度与页记录数不符。")
+        for time_minutes, price_acc_raw, volume, status_raw, event_kind in zip(
+            time_minutes_col,
+            price_acc_raw_col,
+            volume_col,
+            status_raw_col,
+            event_kind_col,
+            strict=True,
+        ):
+            if (
+                type(time_minutes) is not int
+                or type(price_acc_raw) is not int
+                or type(volume) is not int
+                or type(status_raw) is not int
+            ):
+                raise ValueError("历史分笔字段类型无效。")
+            if status_raw == _AUCTION_SNAPSHOT_STATUS or event_kind == "auction_snapshot":
+                continue
+            if not 0 <= time_minutes < 1440:
+                raise ValueError("历史分笔时间超出当日范围。")
+            if price_acc_raw <= 0:
+                raise ValueError("历史分笔成交价无效。")
+            if volume < 0:
+                raise ValueError("历史分笔成交量无效。")
+            hour, minute = divmod(time_minutes, 60)
+            timestamp = datetime(trading_date.year, trading_date.month, trading_date.day, hour, minute, tzinfo=BEIJING)
+            ticks.append(
+                HistoricalTradeTick(
+                    index=len(ticks),
+                    timestamp=timestamp,
+                    price=Decimal(price_acc_raw) * tick,
+                    shares=volume * 100,
+                    side=_trade_side(status_raw),
+                    kind=_trade_kind(time_minutes, status_raw),
+                )
+            )
+    return tuple(ticks)
 
 
 def _ratio(security: Security, name: str | None, ordinary: bool | None, day: date, *, historical: bool) -> int | None:
@@ -1833,16 +1911,59 @@ class EltdxMarketCapability(MarketCapability):
         stop: StopSignal | None = None,
     ) -> HistoricalTrades:
         """
-        按需读取指定证券单个历史交易日的全天历史分笔成交明细；当前版本暂未接入，返回标准缺失问题。
+        按需分页读取指定证券单个历史交易日的全天历史分笔成交明细，按真实先后顺序升序返回。
+        自动过滤竞价试撮快照，区分 09:25 开盘竞价、连续竞价、15:00 收盘竞价与 15:05–15:30 盘后固定价格成交，
+        并按证券最小报价单位（普通 A 股 0.01 元、场内 ETF 0.001 元）与整股/份（手数乘以 100）换算。
+
+        :param security: 目标沪深标的范围证券或参考指数身份。
+        :param trading_date: 目标历史交易日（北京时间自然日）。
+        :param deadline: 本次读取的绝对截止时点。
+        :param stop: 可选协作停止信号。
+        :return: 当日按先后顺序排列的历史分笔成交对象。
+        :raises Rejected: 无可用历史分笔或返回日期不符时抛出 `missing_input`，传输或协议异常抛出 `read_failed`/`timeout`。
         """
-        market_symbol(security)
-        raise Rejected(
-            Problem(
-                "missing_input",
-                "当前行情来源暂未提供历史分笔成交明细。",
-                subject=Security(security.market, security.code),
-            )
-        )
+        code = market_symbol(security)
+        ident = Security(security.market, security.code)
+        tick = price_tick(ident)
+
+        def collect(budget: Budget) -> HistoricalTrades:
+            self._preload_directory(ident, budget)
+            pages: list[Any] = []
+            offset = 0
+            previous_close: Decimal | None = None
+            for _ in range(_HISTORICAL_TRADES_MAX_PAGES):
+                page = budget.read(
+                    lambda start=offset: self._client.trades.history_batch(
+                        code, trading_date, start=start, count=_TRADE_PAGE_SIZE
+                    )
+                )
+                if page is None:
+                    raise Rejected(Problem("read_failed", "历史分笔响应为空。", subject=ident))
+                check_identity(page, ident)
+                page_day = _date_value(getattr(page, "trading_date", None))
+                if page_day != trading_date:
+                    raise Rejected(Problem("missing_input", "历史分笔返回交易日缺失或与请求日期不符。", subject=ident))
+                if previous_close is None:
+                    previous_close = _parse_positive_decimal(getattr(page, "price_base_raw_f32", None), tick)
+                count = getattr(page, "count", None)
+                if type(count) is not int or count < 0:
+                    raise ValueError("历史分笔页记录数无效。")
+                if count == 0:
+                    break
+                page_start = getattr(page, "start", None)
+                if page_start is not None and (type(page_start) is not int or page_start != offset):
+                    raise ValueError("历史分笔分页偏移量不符。")
+                pages.append(page)
+                offset += count
+            else:
+                raise Rejected(Problem("read_failed", "历史分笔分页超出上限。", subject=ident))
+
+            ticks = _decode_trade_batch_pages(pages, trading_date, tick)
+            if not ticks:
+                raise Rejected(Problem("missing_input", "指定交易日无可用历史分笔成交明细。", subject=ident))
+            return HistoricalTrades(ident, trading_date, self._stamp(), previous_close, ticks)
+
+        return self._slot.run(deadline, collect, stop=stop)
 
     def historical_day_facts(
         self,
