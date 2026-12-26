@@ -3,7 +3,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from itertools import cycle
 from typing import Any, Literal
 
@@ -167,6 +167,29 @@ def _levels(rows: Any) -> tuple[BookLevel, ...]:
 
 def _quantize(value: Decimal, tick: Decimal) -> Decimal:
     return value.quantize(tick, ROUND_HALF_UP)
+
+
+def _parse_finite_decimal(value: Any) -> Decimal | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        return Decimal(str(value))
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            parsed = Decimal(text)
+        except InvalidOperation:
+            return None
+        return parsed if parsed.is_finite() else None
+    return None
 
 
 def _parse_positive_decimal(value: Any, quantum: Decimal) -> Decimal | None:
@@ -450,12 +473,53 @@ def _date_value(value: Any) -> date | None:
         return value.date()
     if isinstance(value, date):
         return value
+    if type(value) is int:
+        text = str(value)
+        if len(text) == 8:
+            try:
+                return date.fromisoformat(text)
+            except ValueError:
+                return None
+        return None
     if isinstance(value, str):
+        text = value.strip()
         try:
-            return date.fromisoformat(value[:10])
+            return date.fromisoformat(text[:10])
         except ValueError:
             return None
     return None
+
+
+def _historical_limit_eligible(security: Security, info: _DirectoryInfo, trading_date: date) -> bool:
+    if not is_ordinary_stock(security) or info.ordinary_a_share is False:
+        return False
+    label = (info.name or "").strip().upper()
+    if label:
+        risk = label.startswith(_RISK_WARNING_NAME_PREFIXES)
+        if "退" in label or (not risk and label.startswith("S")):
+            return False
+    if security.code.startswith(_STAR_MARKET_CODE_PREFIX):
+        return True
+    if security.code.startswith(_CHINEXT_CODE_PREFIXES):
+        return trading_date >= _CHINEXT_LIMIT_REFORM_DATE
+    return trading_date >= _RISK_WARNING_LIMIT_REFORM_DATE
+
+
+def _parse_historical_limit_row(row: Any, security: Security, trading_date: date) -> Prices:
+    if _date_value(getattr(row, "trade_date", None)) != trading_date:
+        return None, None
+    status = getattr(row, "limit_status", None)
+    if status is not None and status != "normal":
+        return None, None
+    row_name = getattr(row, "name", None)
+    if isinstance(row_name, str) and "退" in row_name:
+        return None, None
+    tick = price_tick(security)
+    upper = _parse_positive_decimal(getattr(row, "limit_up_price", None), tick)
+    lower = _parse_positive_decimal(getattr(row, "limit_down_price", None), tick)
+    if upper is None or lower is None or lower > upper:
+        return None, None
+    return upper, lower
 
 
 def _auction_price(security: Security, tick: Any) -> Decimal | None:
@@ -608,6 +672,15 @@ class EltdxMarketCapability(MarketCapability):
             ValueError,
             AttributeError,
             ArithmeticError,
+        )
+        self._historical_soft_errors: tuple[type[BaseException], ...] = (
+            *self._errors.eltdx_errors,
+            TypeError,
+            ValueError,
+            AttributeError,
+            ArithmeticError,
+            LookupError,
+            RuntimeError,
         )
         self._slot = slot
         self._mac_reader = mac_reader
@@ -1965,6 +2038,295 @@ class EltdxMarketCapability(MarketCapability):
 
         return self._slot.run(deadline, collect, stop=stop)
 
+    def _fetch_historical_limits_chunk(
+        self,
+        chunk: tuple[Security, ...],
+        trading_date: date,
+        budget: Budget,
+    ) -> dict[Security, Prices]:
+        by_code = {symbol(sec): sec for sec in chunk}
+        codes = list(by_code)
+        table = budget.read(lambda codes=codes: self._client.helpers.daily_price_limits(codes, trade_date=trading_date))
+        rows = getattr(table, "rows", None)
+        if rows is None:
+            return {}
+        parsed: dict[Security, Prices] = {}
+        for row in rows:
+            raw_code = getattr(row, "full_code", None)
+            if not isinstance(raw_code, str):
+                continue
+            sec = by_code.get(raw_code.lower())
+            if sec is None:
+                continue
+            parsed[sec] = _parse_historical_limit_row(row, sec, trading_date)
+        return parsed
+
+    def _read_historical_limits(
+        self,
+        eligible: tuple[Security, ...],
+        trading_date: date,
+        budget: Budget,
+    ) -> dict[Security, Prices]:
+        limits: dict[Security, Prices] = {}
+        for offset in range(0, len(eligible), 80):
+            chunk = eligible[offset : offset + 80]
+            try:
+                limits.update(self._fetch_historical_limits_chunk(chunk, trading_date, budget))
+            except (Rejected, *self._errors.transport_errors):
+                raise
+            except self._historical_soft_errors:
+                budget.remaining()
+                if len(chunk) == 1:
+                    continue
+                for sec in chunk:
+                    try:
+                        limits.update(self._fetch_historical_limits_chunk((sec,), trading_date, budget))
+                    except (Rejected, *self._errors.transport_errors):
+                        raise
+                    except self._historical_soft_errors:
+                        budget.remaining()
+        return limits
+
+    def _read_historical_share_capital_from_changes(
+        self,
+        security: Security,
+        trading_date: date,
+        budget: Budget,
+    ) -> tuple[Decimal | None, Decimal | None, bool]:
+        code = symbol(security)
+        try:
+            changes = budget.read(lambda code=code: self._client.corporate.capital_changes(code))
+            if changes is None:
+                return None, None, False
+            check_identity(changes, security)
+            rows: list[tuple[date, Decimal | None, Decimal | None]] = []
+            for row in changes.records:
+                if getattr(row, "category_raw", None) not in _SHARE_CHANGE_CATEGORIES:
+                    continue
+                check_identity(row, security)
+                ex_date = _date_value(getattr(row, "date", None))
+                if ex_date is None:
+                    raise ValueError("股本变动记录缺少生效日期。")
+                circulating = _optional_positive_decimal(getattr(row, "c3_value", None))
+                total = _optional_positive_decimal(getattr(row, "c4_value", None))
+                if circulating is None and total is None:
+                    continue
+                rows.append((ex_date, total, circulating))
+        except (Rejected, *self._errors.transport_errors):
+            raise
+        except self._historical_soft_errors:
+            budget.remaining()
+            return None, None, False
+
+        rows.sort(key=lambda item: item[0])
+        total_at: Decimal | None = None
+        circulating_at: Decimal | None = None
+        has_subsequent = False
+        for ex_date, total, circulating in rows:
+            if ex_date <= trading_date:
+                if total is not None:
+                    total_at = total
+                if circulating is not None:
+                    circulating_at = circulating
+            else:
+                has_subsequent = True
+        need_fallback = (not has_subsequent) and (total_at is None or circulating_at is None)
+        return total_at, circulating_at, need_fallback
+
+    def _fetch_historical_finance_chunk(
+        self,
+        chunk: tuple[Security, ...],
+        trading_date: date,
+        budget: Budget,
+    ) -> dict[Security, Prices]:
+        codes = [symbol(sec) for sec in chunk]
+        page = budget.read(lambda codes=codes: self._client.corporate.finance_batch(codes, on_missing="skip"))
+        records = _indexed(page.records)
+        parsed: dict[Security, Prices] = {}
+        for sec in chunk:
+            raw = records.get(sec)
+            if raw is None:
+                continue
+            ipo_date = _date_value(getattr(raw, "ipo_date", None))
+            if ipo_date is not None and trading_date < ipo_date:
+                continue
+            total = _optional_positive_decimal(getattr(raw, "total_shares", None))
+            circulating = _optional_positive_decimal(getattr(raw, "circulating_shares", None))
+            parsed[sec] = (total, circulating)
+        return parsed
+
+    def _read_historical_finance_fallback(
+        self,
+        targets: tuple[Security, ...],
+        trading_date: date,
+        budget: Budget,
+    ) -> dict[Security, Prices]:
+        fallback: dict[Security, Prices] = {}
+        for offset in range(0, len(targets), 80):
+            chunk = targets[offset : offset + 80]
+            try:
+                fallback.update(self._fetch_historical_finance_chunk(chunk, trading_date, budget))
+            except (Rejected, *self._errors.transport_errors):
+                raise
+            except self._historical_soft_errors:
+                budget.remaining()
+                if len(chunk) == 1:
+                    continue
+                for sec in chunk:
+                    try:
+                        fallback.update(self._fetch_historical_finance_chunk((sec,), trading_date, budget))
+                    except (Rejected, *self._errors.transport_errors):
+                        raise
+                    except self._historical_soft_errors:
+                        budget.remaining()
+        return fallback
+
+    def _read_historical_opening_match(
+        self,
+        security: Security,
+        trading_date: date,
+        now_bj: datetime,
+        budget: Budget,
+    ) -> tuple[Decimal | None, int | None]:
+        if datetime.combine(trading_date, time(9, 25), BEIJING) > now_bj:
+            return None, None
+        code = symbol(security)
+        try:
+            tick = budget.read(lambda code=code: self._client.trades.opening_match_history(code, trading_date))
+            if tick is None:
+                return None, None
+            if hasattr(tick, "exchange") and hasattr(tick, "code"):
+                check_identity(tick, security)
+            if getattr(tick, "event_kind", None) == "auction_snapshot":
+                return None, None
+            if getattr(tick, "status_raw", None) == 8:
+                return None, None
+            if getattr(tick, "time_minutes", None) != 565:
+                return None, None
+            trade_dt = getattr(tick, "trade_datetime", None)
+            tick_day = _date_value(getattr(tick, "trading_date", None))
+            if trade_dt is not None:
+                if not isinstance(trade_dt, datetime):
+                    return None, None
+                local = trade_dt.astimezone(BEIJING) if trade_dt.tzinfo is not None else trade_dt
+                if local.date() != trading_date or (local.hour, local.minute) != (9, 25):
+                    return None, None
+            elif tick_day is not None:
+                if tick_day != trading_date:
+                    return None, None
+            else:
+                return None, None
+            price = _auction_price(security, tick)
+            volume = getattr(tick, "volume", None)
+            shares = volume * 100 if type(volume) is int and volume >= 0 else None
+            if price is None or shares is None:
+                return None, None
+            return price, shares
+        except (Rejected, *self._errors.transport_errors):
+            raise
+        except self._historical_soft_errors:
+            budget.remaining()
+            return None, None
+
+    def _read_historical_opening_unmatched(
+        self,
+        security: Security,
+        trading_date: date,
+        now_bj: datetime,
+        budget: Budget,
+    ) -> int | None:
+        if datetime.combine(trading_date, time(9, 25), BEIJING) > now_bj:
+            return None
+        code = symbol(security)
+        try:
+            series = budget.read(lambda code=code: self._client.auctions.series(code, date=trading_date))
+            if series is None:
+                return None
+            check_identity(series, security)
+            series_day = _date_value(getattr(series, "trading_date", None))
+            if series_day != trading_date:
+                return None
+            points = getattr(series, "points", None)
+            if points is None:
+                return None
+            if trading_date == now_bj.date():
+                now_seconds = now_bj.hour * 3600 + now_bj.minute * 60 + now_bj.second
+                if any(
+                    type(sec := getattr(pt, "time_seconds", None)) is int and sec > now_seconds + 60 for pt in points
+                ):
+                    return None
+            morning_points = [
+                pt
+                for pt in points
+                if type(sec := getattr(pt, "time_seconds", None)) is int
+                and _OPEN_AUCTION_START_SECONDS <= sec <= _OPEN_AUCTION_END_SECONDS
+            ]
+            if not morning_points:
+                return None
+            final_point = max(enumerate(morning_points), key=lambda pair: (pair[1].time_seconds, pair[0]))[1]
+            unmatched_lots = getattr(final_point, "unmatched_signed_raw", None)
+            if type(unmatched_lots) is not int:
+                return None
+            return unmatched_lots * 100
+        except (Rejected, *self._errors.transport_errors):
+            raise
+        except self._historical_soft_errors:
+            budget.remaining()
+            return None
+
+    def _read_historical_money_flow(
+        self,
+        security: Security,
+        trading_date: date,
+        now_bj: datetime,
+        budget: Budget,
+    ) -> Decimal | None:
+        if not is_ordinary_stock(security) or datetime.combine(trading_date, time(15), BEIJING) > now_bj:
+            return None
+        code = symbol(security)
+        accepted_codes = {code, security.code}
+        try:
+            flow = budget.read(lambda code=code: self._client.money_flow.daily(code))
+            if flow is not None:
+                full = getattr(flow, "full_code", None)
+                if isinstance(full, str):
+                    if full.lower() != code:
+                        raise ValueError("资金流证券身份不匹配。")
+                else:
+                    check_identity(flow, security)
+                for row in getattr(flow, "records", ()):
+                    if _date_value(getattr(row, "date", None)) == trading_date:
+                        val = _parse_finite_decimal(getattr(row, "main_net", None))
+                        if val is not None:
+                            return val
+                        break
+        except (Rejected, *self._errors.transport_errors):
+            raise
+        except self._historical_soft_errors:
+            budget.remaining()
+
+        try:
+            series = budget.read(lambda code=code: self._client.money_flow.history(code, days=60))
+            if series is None:
+                return None
+            series_code = getattr(series, "code", None)
+            if isinstance(series_code, str) and series_code.strip().lower() not in accepted_codes:
+                return None
+            for row in getattr(series, "rows", ()):
+                if not isinstance(row, dict):
+                    continue
+                row_code = row.get("N002")
+                if isinstance(row_code, str) and row_code.strip() and row_code.strip().lower() not in accepted_codes:
+                    continue
+                if _date_value(row.get("N001")) == trading_date:
+                    return _parse_finite_decimal(row.get("N004"))
+            return None
+        except (Rejected, *self._errors.transport_errors):
+            raise
+        except self._historical_soft_errors:
+            budget.remaining()
+            return None
+
     def historical_day_facts(
         self,
         securities: tuple[Security, ...],
@@ -1974,8 +2336,93 @@ class EltdxMarketCapability(MarketCapability):
         stop: StopSignal | None = None,
     ) -> dict[Security, HistoricalDayFacts | Problem]:
         """
-        批量读取指定历史交易日的可选逐日增强事实；当前版本暂未接入，返回空字典。
+        批量读取指定历史交易日的可选逐日增强事实（历史涨跌停边界、历史每日股本、09:25 开盘竞价及已收盘日度主力净流入）。
+
+        单个成员目录精度不符时逐项返回 `Problem("read_failed")`；单个增强子查询缺失或软失败仅留空对应字段，
+        公共网络或超时故障整体抛出 `Rejected`。
+
+        :param securities: 目标沪深标的范围证券或参考指数元组。
+        :param trading_date: 目标历史交易日（北京时间自然日）。
+        :param deadline: 本次读取的绝对截止时点。
+        :param stop: 可选协作停止信号。
+        :return: 每只请求证券对应的 `HistoricalDayFacts` 或 `Problem`。
+        :raises Rejected: 证券不受支持、超时或公共传输失败时抛出。
         """
+        securities = tuple(dict.fromkeys(Security(sec.market, sec.code) for sec in securities))
         for security in securities:
             market_symbol(security)
-        return {}
+        if not securities:
+            return {}
+
+        def collect(budget: Budget) -> dict[Security, HistoricalDayFacts | Problem]:
+            now_bj = self.clock.now().astimezone(BEIJING)
+            day = now_bj.date()
+            result: dict[Security, HistoricalDayFacts | Problem] = {}
+            directory_info: dict[Security, _DirectoryInfo] = {}
+            valid_securities: list[Security] = []
+            for security in securities:
+                try:
+                    directory_info[security] = self._security_info(security, day, budget)
+                except _DirectoryInvalid as exc:
+                    result[security] = exc.problem
+                    continue
+                valid_securities.append(security)
+
+            limit_eligible = tuple(
+                sec for sec in valid_securities if _historical_limit_eligible(sec, directory_info[sec], trading_date)
+            )
+            limits_map = self._read_historical_limits(limit_eligible, trading_date, budget) if limit_eligible else {}
+
+            shares_map: dict[Security, Prices] = {}
+            finance_fallback_targets: list[Security] = []
+            for security in valid_securities:
+                if not is_ordinary_stock(security):
+                    continue
+                total, circulating, need_fallback = self._read_historical_share_capital_from_changes(
+                    security, trading_date, budget
+                )
+                shares_map[security] = (total, circulating)
+                if need_fallback:
+                    finance_fallback_targets.append(security)
+
+            if finance_fallback_targets:
+                finance_map = self._read_historical_finance_fallback(
+                    tuple(finance_fallback_targets), trading_date, budget
+                )
+                for sec, (fin_total, fin_circulating) in finance_map.items():
+                    cur_total, cur_circulating = shares_map.get(sec, (None, None))
+                    shares_map[sec] = (
+                        cur_total if cur_total is not None else fin_total,
+                        cur_circulating if cur_circulating is not None else fin_circulating,
+                    )
+
+            for security in valid_securities:
+                upper, lower = limits_map.get(security, (None, None))
+                total_shares, circulating_shares = shares_map.get(security, (None, None))
+                if is_index_security(security):
+                    opening_price: Decimal | None = None
+                    opening_shares: int | None = None
+                    opening_unmatched: int | None = None
+                    daily_flow: Decimal | None = None
+                else:
+                    opening_price, opening_shares = self._read_historical_opening_match(
+                        security, trading_date, now_bj, budget
+                    )
+                    opening_unmatched = self._read_historical_opening_unmatched(security, trading_date, now_bj, budget)
+                    daily_flow = self._read_historical_money_flow(security, trading_date, now_bj, budget)
+                result[security] = HistoricalDayFacts(
+                    security,
+                    trading_date,
+                    self._stamp(),
+                    upper_limit=upper,
+                    lower_limit=lower,
+                    total_shares=total_shares,
+                    circulating_shares=circulating_shares,
+                    opening_auction_price=opening_price,
+                    opening_auction_shares=opening_shares,
+                    opening_auction_unmatched_shares=opening_unmatched,
+                    daily_main_net_inflow=daily_flow,
+                )
+            return result
+
+        return self._slot.run(deadline, collect, stop=stop)
