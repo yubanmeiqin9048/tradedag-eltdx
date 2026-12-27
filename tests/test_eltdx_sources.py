@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from struct import pack
 from threading import Event
 from types import SimpleNamespace as Row
@@ -101,7 +101,7 @@ def test_all_etfs_filters_by_directory_category_and_in_scope_etf_rules() -> None
             "深158ETF",
             None,
         ]
-        assert result.received_at == START and result.replace
+        assert result.received_at == START - timedelta(hours=1) and result.replace
     finally:
         plugin.close()
 
@@ -123,13 +123,46 @@ def test_incomplete_market_and_stopped_request_return_no_members() -> None:
         stop = Event()
         stop.set()
         cap = plugin.capability(SOURCES_CAPABILITY_ID)
-        for day, deadline, signal in (
-            (START.date(), END, stop),
-            (START.date(), START, None),
-            (START.date() - timedelta(days=1), END, None),
+        for day, as_of, deadline, signal, expected_code in (
+            (START.date(), START, END, stop, "timeout"),
+            (START.date(), START, START, None, "timeout"),
+            (START.date() - timedelta(days=1), START, END, None, "invalid"),
+            (START.date(), START - timedelta(days=1), END, None, "invalid"),
+            (START.date() + timedelta(days=1), START + timedelta(days=1), END, None, "invalid"),
         ):
-            assert cap.read("all_a_shares", day, START, deadline, stop=signal).status == "failed"
+            failed = cap.read("all_a_shares", day, as_of, deadline, stop=signal)
+            assert failed.status == "failed"
+            assert failed.problem is not None and failed.problem.code == expected_code
         assert client.mock_calls == []
+    finally:
+        plugin.close()
+
+
+def test_historical_trading_date_succeeds_with_matching_as_of_and_real_wall_clock_deadline() -> None:
+    client = Mock()
+    client.codes.count.side_effect = [1, 1]
+    client.codes.list.side_effect = [
+        [Row(exchange="sh", code="600519", category="a_share", name="贵州茅台")],
+        [Row(exchange="sz", code="000001", category="a_share", name="平安银行")],
+    ]
+    historical_as_of_utc = datetime(2022, 5, 16, 1, 35, tzinfo=UTC)
+    historical_as_of_bj = historical_as_of_utc.astimezone(START.tzinfo)
+    historical_day = historical_as_of_bj.date()
+    assert historical_day < START.date()
+
+    plugin, reader = _start(client)
+    try:
+        result = reader.read("all_a_shares", historical_day, historical_as_of_utc, END)
+        assert result.status == "complete"
+        assert result.members == (Security("SH", "600519", name="贵州茅台"), Security("SZ", "000001", name="平安银行"))
+        assert result.received_at == historical_as_of_bj
+        assert result.received_at is not None and result.received_at.utcoffset() == timedelta(hours=8)
+        assert result.replace is True
+
+        expired = reader.read("all_a_shares", historical_day, historical_as_of_utc, START)
+        assert expired.status == "failed"
+        assert expired.problem is not None and expired.problem.code == "timeout"
+        assert client.codes.count.call_count == 2
     finally:
         plugin.close()
 

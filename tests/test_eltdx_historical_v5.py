@@ -1,5 +1,6 @@
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from threading import Event
 from types import SimpleNamespace as Row
 
 import pytest
@@ -8,6 +9,7 @@ from app.plugin_api import (
     Rejected,
     Security,
 )
+from eltdx.exceptions import EltdxError, ResponseTimeoutError, TransportError
 from helpers import BEIJING, END, START, STOCK, Clock, open_capability, record, sdk
 
 ETF = Security("SH", "510300")
@@ -249,6 +251,121 @@ def test_daily_bars_range_paginates_stops_early_and_uses_milli_prices() -> None:
         plugin.close()
 
 
+def test_short_intermediate_pages_under_800_continue_until_empty_page() -> None:
+    client = sdk()
+    daily_pages = {
+        0: [
+            _kline(
+                datetime(2025, 3, 4, 9, 30, tzinfo=BEIJING),
+                open_milli=10300,
+                high_milli=10400,
+                low_milli=10250,
+                close_milli=10350,
+            ),
+            _kline(
+                datetime(2025, 3, 5, 9, 30, tzinfo=BEIJING),
+                open_milli=10350,
+                high_milli=10500,
+                low_milli=10300,
+                close_milli=10450,
+            ),
+        ],
+        2: [
+            _kline(
+                datetime(2025, 3, 2, 9, 30, tzinfo=BEIJING),
+                open_milli=10100,
+                high_milli=10200,
+                low_milli=10050,
+                close_milli=10150,
+            ),
+            _kline(
+                datetime(2025, 3, 3, 9, 30, tzinfo=BEIJING),
+                open_milli=10150,
+                high_milli=10300,
+                low_milli=10100,
+                close_milli=10250,
+            ),
+        ],
+        4: [
+            _kline(
+                datetime(2025, 3, 1, 9, 30, tzinfo=BEIJING),
+                open_milli=10000,
+                high_milli=10100,
+                low_milli=9950,
+                close_milli=10050,
+            ),
+        ],
+    }
+    minute_pages = {
+        0: [
+            _kline(
+                datetime(2026, 11, 20, 9, 30, tzinfo=BEIJING),
+                open_milli=10300,
+                high_milli=10350,
+                low_milli=10280,
+                close_milli=10320,
+            ),
+        ],
+        1: [
+            _kline(
+                datetime(2026, 11, 19, 9, 31, tzinfo=BEIJING),
+                open_milli=10150,
+                high_milli=10220,
+                low_milli=10130,
+                close_milli=10200,
+            ),
+        ],
+        2: [
+            _kline(
+                datetime(2026, 11, 18, 14, 59, tzinfo=BEIJING),
+                open_milli=9980,
+                high_milli=10020,
+                low_milli=9970,
+                close_milli=10000,
+            ),
+            _kline(
+                datetime(2026, 11, 19, 9, 30, tzinfo=BEIJING),
+                open_milli=10100,
+                high_milli=10160,
+                low_milli=10080,
+                close_milli=10150,
+            ),
+        ],
+    }
+    daily_starts: list[int] = []
+    minute_starts: list[int] = []
+
+    def get_bars(code: str, *, period: str, start: int = 0, **_kwargs: object) -> Row:
+        if period == "day":
+            daily_starts.append(start)
+            return record(bars=daily_pages.get(start, []))
+        minute_starts.append(start)
+        return record(bars=minute_pages.get(start, []))
+
+    client.bars.get.side_effect = get_bars
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        daily = cap.daily_bars_range(STOCK, date(2025, 3, 1), date(2025, 3, 5), END)
+        assert daily_starts == [0, 2, 4, 5]
+        assert [b.trading_date for b in daily.bars] == [
+            date(2025, 3, 1),
+            date(2025, 3, 2),
+            date(2025, 3, 3),
+            date(2025, 3, 4),
+            date(2025, 3, 5),
+        ]
+
+        intraday = cap.intraday_bars(STOCK, date(2026, 11, 19), END)
+        assert minute_starts == [0, 1, 2]
+        assert intraday.series_kind == "ohlc"
+        assert intraday.previous_close == Decimal("10.00")
+        assert intraday.open_price == Decimal("10.10")
+        assert [b.close for b in intraday.bars] == [Decimal("10.15"), Decimal("10.20")]
+        client.minutes.history.assert_not_called()
+    finally:
+        plugin.close()
+
+
 def test_daily_bars_range_preloads_directory_for_etf_three_decimals_and_supports_index() -> None:
     events: list[str] = []
     client = sdk()
@@ -262,8 +379,10 @@ def test_daily_bars_range_preloads_directory_for_etf_three_decimals_and_supports
             Row(exchange="sh", code="000300", name="沪深300", category="index", multiple=100, decimal=2),
         ]
 
-    def get_bars(code: str, **_kwargs: object) -> Row:
+    def get_bars(code: str, **kwargs: object) -> Row:
         events.append(f"bars:{code}")
+        if kwargs.get("start"):
+            return Row(exchange="sh", code=code[2:], market_id=1, bars=[])
         if code == "sh551000":
             return Row(
                 exchange="sh",
@@ -322,40 +441,42 @@ def test_daily_bars_range_falls_back_to_delisted_bars_for_ordinary_stock() -> No
     delisted_stock = Security("SZ", "000018")
     client = sdk()
     client.bars.get.return_value = Row(exchange="sz", code="000018", market_id=0, bars=[])
-    client.delisted_bars.get.return_value = Row(
-        exchange="sz",
-        code="000018",
-        market_id=0,
-        bars=[
-            _kline(
-                datetime(2022, 6, 1, 0, 0, tzinfo=BEIJING),
-                open_milli=1200,
-                high_milli=1250,
-                low_milli=1180,
-                close_milli=1230,
-                volume_lots=300,
-                amount=36900.0,
-            ),
-            _kline(
-                datetime(2022, 6, 2, 0, 0, tzinfo=BEIJING),
-                open_milli=1230,
-                high_milli=1260,
-                low_milli=1190,
-                close_milli=1210,
-                volume_lots=150,
-                amount=18150.0,
-            ),
-            _kline(
-                datetime(2022, 6, 10, 0, 0, tzinfo=BEIJING),
-                open_milli=1100,
-                high_milli=1120,
-                low_milli=1050,
-                close_milli=1080,
-                volume_lots=80,
-                amount=8640.0,
-            ),
-        ],
-    )
+    delisted_page_0 = [
+        _kline(
+            datetime(2022, 6, 1, 0, 0, tzinfo=BEIJING),
+            open_milli=1200,
+            high_milli=1250,
+            low_milli=1180,
+            close_milli=1230,
+            volume_lots=300,
+            amount=36900.0,
+        ),
+        _kline(
+            datetime(2022, 6, 2, 0, 0, tzinfo=BEIJING),
+            open_milli=1230,
+            high_milli=1260,
+            low_milli=1190,
+            close_milli=1210,
+            volume_lots=150,
+            amount=18150.0,
+        ),
+        _kline(
+            datetime(2022, 6, 10, 0, 0, tzinfo=BEIJING),
+            open_milli=1100,
+            high_milli=1120,
+            low_milli=1050,
+            close_milli=1080,
+            volume_lots=80,
+            amount=8640.0,
+        ),
+    ]
+    delisted_calls: list[tuple[str, str, int, int]] = []
+
+    def get_delisted(code: str, *, period: str = "day", start: int = 0, count: int = 800, **_kw: object) -> Row:
+        delisted_calls.append((code, period, start, count))
+        return Row(exchange="sz", code="000018", market_id=0, bars=delisted_page_0 if start == 0 else [])
+
+    client.delisted_bars.get.side_effect = get_delisted
     plugin, cap = open_capability(Clock(), client)
     try:
         result = cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 5), END)
@@ -364,8 +485,9 @@ def test_daily_bars_range_falls_back_to_delisted_bars_for_ordinary_stock() -> No
         assert [b.trading_date for b in result.bars] == [date(2022, 6, 1), date(2022, 6, 2)]
         assert result.bars[0].close == Decimal("1.23")
         assert result.bars[0].volume_shares == Decimal(30000)
-        client.delisted_bars.get.assert_called_once_with("000018", period="day", all_pages=True)
+        assert delisted_calls == [("000018", "day", 0, 800), ("000018", "day", 3, 800)]
 
+        client.delisted_bars.get.side_effect = None
         client.delisted_bars.get.return_value = Row(exchange="sz", code="000018", market_id=0, bars=[])
         empty_res = cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 5), END)
         assert empty_res.bars == ()
@@ -380,6 +502,100 @@ def test_daily_bars_range_falls_back_to_delisted_bars_for_ordinary_stock() -> No
         etf_empty = cap.daily_bars_range(ETF, date(2022, 6, 1), date(2022, 6, 5), END)
         assert etf_empty.bars == () and etf_empty.delisted is False
         client.delisted_bars.get.assert_not_called()
+    finally:
+        plugin.close()
+
+
+def test_delisted_bars_paginates_stops_early_isolates_soft_miss_and_propagates_transport() -> None:
+    delisted_stock = Security("SZ", "000018")
+    client = sdk()
+    client.bars.get.return_value = Row(exchange="sz", code="000018", market_id=0, bars=[])
+    pages = {
+        0: [
+            _kline(
+                datetime(2022, 6, 6, 0, 0, tzinfo=BEIJING),
+                open_milli=1150,
+                high_milli=1180,
+                low_milli=1120,
+                close_milli=1140,
+            ),
+            _kline(
+                datetime(2022, 6, 7, 0, 0, tzinfo=BEIJING),
+                open_milli=1140,
+                high_milli=1160,
+                low_milli=1100,
+                close_milli=1110,
+            ),
+        ],
+        2: [
+            _kline(
+                datetime(2022, 5, 31, 0, 0, tzinfo=BEIJING),
+                open_milli=1210,
+                high_milli=1240,
+                low_milli=1190,
+                close_milli=1200,
+            ),
+            _kline(
+                datetime(2022, 6, 1, 0, 0, tzinfo=BEIJING),
+                open_milli=1200,
+                high_milli=1250,
+                low_milli=1180,
+                close_milli=1230,
+            ),
+        ],
+        4: [
+            _kline(
+                datetime(2022, 5, 20, 0, 0, tzinfo=BEIJING),
+                open_milli=1300,
+                high_milli=1320,
+                low_milli=1280,
+                close_milli=1290,
+            ),
+        ],
+    }
+    starts: list[int] = []
+
+    def paginated_delisted(code: str, *, period: str = "day", start: int = 0, count: int = 800) -> Row:
+        assert (code, period, count) == ("000018", "day", 800)
+        starts.append(start)
+        return Row(exchange="sz", code="000018", market_id=0, bars=pages.get(start, []))
+
+    client.delisted_bars.get.side_effect = paginated_delisted
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        res = cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 6), END)
+        assert starts == [0, 2]
+        assert res.delisted is True
+        assert [b.trading_date for b in res.bars] == [date(2022, 6, 1), date(2022, 6, 6)]
+
+        stop_between = Event()
+        stop_starts: list[int] = []
+
+        def stop_after_first_page(code: str, *, period: str = "day", start: int = 0, count: int = 800) -> Row:
+            stop_starts.append(start)
+            stop_between.set()
+            return Row(exchange="sz", code="000018", market_id=0, bars=pages[0])
+
+        client.delisted_bars.get.side_effect = stop_after_first_page
+        with pytest.raises(Rejected) as mid_stopped:
+            cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 6), END, stop=stop_between)
+        assert mid_stopped.value.problem.code == "timeout"
+        assert stop_starts == [0]
+
+        client.delisted_bars.get.side_effect = EltdxError("code not in delisted directory")
+        soft_miss = cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 6), END)
+        assert soft_miss.bars == ()
+        assert soft_miss.delisted is False
+
+        client.delisted_bars.get.side_effect = TransportError("socket reset")
+        with pytest.raises(Rejected) as transport_err:
+            cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 6), END)
+        assert transport_err.value.problem.code == "read_failed"
+
+        client.delisted_bars.get.side_effect = ResponseTimeoutError("delisted read timed out")
+        with pytest.raises(Rejected) as timeout_err:
+            cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 6), END)
+        assert timeout_err.value.problem.code == "timeout"
     finally:
         plugin.close()
 
@@ -591,6 +807,57 @@ def test_intraday_bars_returns_empty_ohlc_when_suspended_day_bracketed_by_1m_win
         assert result.open_price is None
         assert result.bars == ()
         client.minutes.history.assert_not_called()
+    finally:
+        plugin.close()
+
+
+def test_intraday_bars_falls_back_to_minutes_history_when_target_day_straddles_oldest_1m_buffer_edge() -> None:
+    target_day = date(2026, 10, 12)
+    next_day = date(2026, 10, 13)
+    client = sdk()
+    straddling_1m_bars = [
+        _kline(
+            datetime(target_day.year, target_day.month, target_day.day, 13, 30, tzinfo=BEIJING),
+            open_milli=10360,
+            high_milli=10400,
+            low_milli=10340,
+            close_milli=10380,
+            last_close_price_milli=10350,
+        ),
+        _kline(
+            datetime(target_day.year, target_day.month, target_day.day, 14, 59, tzinfo=BEIJING),
+            open_milli=10420,
+            high_milli=10450,
+            low_milli=10400,
+            close_milli=10440,
+        ),
+        _kline(
+            datetime(next_day.year, next_day.month, next_day.day, 9, 30, tzinfo=BEIJING),
+            open_milli=10450,
+            high_milli=10500,
+            low_milli=10430,
+            close_milli=10480,
+        ),
+    ]
+    client.bars.get.side_effect = lambda code, **kwargs: record(bars=straddling_1m_bars if kwargs["start"] == 0 else [])
+    client.minutes.history.return_value = Row(
+        exchange="sz",
+        code="000001",
+        market_id=0,
+        trading_date=target_day,
+        prev_close=9.80,
+        open_price=9.85,
+        points=tuple(_minute_points(target_day, base_milli=9850, step_milli=10, volume=8)),
+    )
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        result = cap.intraday_bars(STOCK, target_day, END)
+        assert result.series_kind == "tick_series"
+        assert result.previous_close == Decimal("9.80")
+        assert result.open_price == Decimal("9.85")
+        assert len(result.bars) == 240
+        assert result.bars[0].start == datetime(2026, 10, 12, 9, 30, tzinfo=BEIJING)
+        client.minutes.history.assert_called_once_with("sz000001", target_day)
     finally:
         plugin.close()
 
