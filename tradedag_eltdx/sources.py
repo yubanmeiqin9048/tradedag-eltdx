@@ -10,8 +10,8 @@ from app.plugin_api.sources import ObservedMember, SourceObservation, SourcesCap
 from .transport import Budget, RequestSlot
 from .values import BEIJING
 
-_ALL_A_SHARES = SourceStrategy("all_a_shares", "全市场（沪深普通 A 股）")
-_ALL_ETFS = SourceStrategy("all_etfs", "全市场（沪深场内 ETF）")
+_ALL_A_SHARES = SourceStrategy("all_a_shares", "全市场（沪深普通 A 股）", point_in_time=False)
+_ALL_ETFS = SourceStrategy("all_etfs", "全市场（沪深场内 ETF）", point_in_time=False)
 _BOARD_MARKETS = {0: "SZ", 1: "SH"}
 _BOARD_PAGE_SIZE = 80
 _CODE_PAGE_SIZE = 1600
@@ -87,7 +87,10 @@ class EltdxSourcesCapability(SourcesCapability):
         self._strategies = (
             _ALL_A_SHARES,
             _ALL_ETFS,
-            *(SourceStrategy(strategy_id, f"通达信板块 {code}") for strategy_id, code in self._boards.items()),
+            *(
+                SourceStrategy(strategy_id, f"通达信板块 {code}", point_in_time=False)
+                for strategy_id, code in self._boards.items()
+            ),
         )
         self._board_reader = board_reader
 
@@ -133,16 +136,22 @@ class EltdxSourcesCapability(SourcesCapability):
         self,
         strategy_id: str,
         trading_date: date,
+        as_of: datetime,
         deadline: datetime,
         *,
         observed: tuple[ObservedMember, ...] = (),
         stop: StopSignal | None = None,
     ) -> SourceObservation:
         """
-        读取当天一次完整名单，失败时返回脱敏问题并使用宿主默认重试间隔。
+        读取一次完整名单，失败时返回脱敏问题并使用宿主默认重试间隔；超时仅依据真实墙钟与 `deadline`。
         """
-        if trading_date != self._clock.now().astimezone(BEIJING).date():
-            return SourceObservation("failed", problem=Problem("invalid", "仅支持读取当前北京时间交易日的名单。"))
+        as_of_bj = as_of.astimezone(BEIJING)
+        today_bj = self._clock.now().astimezone(BEIJING).date()
+        if trading_date != as_of_bj.date() or trading_date > today_bj:
+            return SourceObservation(
+                "failed",
+                problem=Problem("invalid", "请求交易日须与评估时点北京自然日一致且不晚于当前交易日。"),
+            )
         board = self._boards.get(strategy_id)
         board_reader = self._board_reader
         if strategy_id == _ALL_A_SHARES.strategy_id:
@@ -164,7 +173,4 @@ class EltdxSourcesCapability(SourcesCapability):
             members = self._slot.run(deadline, collect, stop=stop)
         except Rejected as exc:
             return SourceObservation("failed", problem=exc.problem)
-        received_at = self._clock.now()
-        if received_at.astimezone(BEIJING).date() != trading_date:
-            return SourceObservation("failed", problem=Problem("timeout", "读取已超过请求的交易日。"))
-        return SourceObservation("complete", members=members, received_at=received_at, replace=True)
+        return SourceObservation("complete", members=members, received_at=as_of_bj, replace=True)
