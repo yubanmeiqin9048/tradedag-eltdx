@@ -466,14 +466,13 @@ def _intraday_from_minutes_history(
     bars.sort(key=lambda item: item.start)
     if not bars:
         return HistoricalIntraday(ident, trading_date, stamp_factory(), "tick_series", prev_close, None, ())
-    open_price = raw_open if raw_open is not None else bars[0].open
     return HistoricalIntraday(
         ident,
         trading_date,
         stamp_factory(),
         "tick_series",
         prev_close,
-        open_price,
+        raw_open,
         tuple(bars),
     )
 

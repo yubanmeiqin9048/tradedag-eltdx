@@ -930,7 +930,7 @@ def test_intraday_bars_falls_back_to_240_point_minutes_history_for_multi_year_st
         assert stock_res.series_kind == "tick_series"
         assert stock_res.trading_date == old_day
         assert stock_res.previous_close == Decimal("12.34")
-        assert stock_res.open_price == Decimal("12.40")
+        assert stock_res.open_price is None
         assert len(stock_res.bars) == 240
         assert stock_res.bars[0].start == datetime(2022, 8, 12, 9, 30, tzinfo=BEIJING)
         assert stock_res.bars[0].end == datetime(2022, 8, 12, 9, 31, tzinfo=BEIJING)
@@ -956,7 +956,7 @@ def test_intraday_bars_falls_back_to_240_point_minutes_history_for_multi_year_st
         idx_res = cap.intraday_bars(HS300, old_day, END)
         assert idx_res.series_kind == "tick_series"
         assert idx_res.previous_close == Decimal("4150.25")
-        assert idx_res.open_price == Decimal("4160.00")
+        assert idx_res.open_price is None
         assert len(idx_res.bars) == 240
         assert idx_res.bars[0].volume_shares is None
         assert idx_res.bars[0].amount is None
