@@ -13,7 +13,8 @@ from typing import Any
 from unittest.mock import MagicMock, Mock
 
 import pytest
-from app.plugin_api import (
+from helpers import END, START, STOCK, Clock, bar, record, sdk
+from tradedag_sdk import (
     FRAMEWORK_VERSION,
     InputSpec,
     PluginContext,
@@ -22,29 +23,23 @@ from app.plugin_api import (
     load_plugin,
     normalize_config,
 )
-from app.plugin_api.loading import cleanup_plugin_modules
-from app.plugin_api.market import (
+from tradedag_sdk.loading import cleanup_plugin_modules
+from tradedag_sdk.market import (
     MARKET_API_VERSION,
     MARKET_CAPABILITY_ID,
     MarketCapability,
 )
-from app.plugin_api.sources import SOURCES_API_VERSION, SOURCES_CAPABILITY_ID, SourcesCapability, SourceStrategy
-from helpers import END, START, STOCK, Clock, bar, record, sdk
+from tradedag_sdk.sources import SOURCES_API_VERSION, SOURCES_CAPABILITY_ID, SourcesCapability, SourceStrategy
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 CAPABILITY_VERSIONS = {MARKET_CAPABILITY_ID: MARKET_API_VERSION, SOURCES_CAPABILITY_ID: SOURCES_API_VERSION}
-HOST_ROOT = next(
-    (candidate for candidate in (Path(p) for p in sys.path) if (candidate / "app" / "plugin_api").is_dir()),
-    PLUGIN_DIR.parent.parent,
-)
 
 
 def test_import_has_no_side_effects_and_defers_eltdx_dependency() -> None:
     code = (
         "import json, sys\n"
         "from pathlib import Path\n"
-        f"sys.path.insert(0, {str(HOST_ROOT)!r})\n"
-        "from app.plugin_api import load_plugin\n"
+        "from tradedag_sdk import load_plugin\n"
         f"load_plugin(Path({str(PLUGIN_DIR)!r}))\n"
         "loaded = [mod for mod in sys.modules if mod == 'eltdx' or mod.startswith('eltdx.')]\n"
         "print(json.dumps(loaded))\n"
@@ -97,7 +92,7 @@ def test_plugin_metadata_and_config_validation() -> None:
         assert manifest.plugin_id == "eltdx"
         assert manifest.name == "Eltdx 行情与选股"
         assert manifest.version == "3.0.0"
-        assert manifest.framework_version == FRAMEWORK_VERSION == 2
+        assert manifest.framework_version == FRAMEWORK_VERSION == 3
         assert manifest.requires_python == ">=3.14"
         assert dict(manifest.capabilities) == CAPABILITY_VERSIONS
         assert manifest.dependencies == ("eltdx>=3.4.2,<4",)
@@ -181,9 +176,8 @@ def test_start_without_injected_client_lazily_imports_eltdx() -> None:
     code = (
         "import json, sys\n"
         "from pathlib import Path\n"
-        f"sys.path.insert(0, {str(HOST_ROOT)!r})\n"
-        "from app.plugin_api import PluginContext, SystemClock, load_plugin\n"
-        "from app.plugin_api.market import MARKET_CAPABILITY_ID, MarketCapability\n"
+        "from tradedag_sdk import PluginContext, SystemClock, load_plugin\n"
+        "from tradedag_sdk.market import MARKET_CAPABILITY_ID, MarketCapability\n"
         f"Plugin = load_plugin(Path({str(PLUGIN_DIR)!r})).plugin_class\n"
         "plugin = Plugin({'endpoint': ''}, PluginContext(clock=SystemClock()))\n"
         "before_start = any(m == 'eltdx' or m.startswith('eltdx.') for m in sys.modules)\n"
@@ -203,10 +197,11 @@ def test_start_without_injected_client_lazily_imports_eltdx() -> None:
     assert json.loads(completed.stdout) == {"before_start": False, "after_start": True, "is_cap": True}
 
 
-def test_source_modules_only_import_host_types_from_plugin_api_and_defer_eltdx() -> None:
+def test_source_modules_only_import_sdk_and_defer_eltdx() -> None:
     forbidden_roots = (
         "app",
         "contracts",
+        "diagnostics",
         "execution_rules",
         "factors",
         "management",
@@ -226,7 +221,7 @@ def test_source_modules_only_import_host_types_from_plugin_api_and_defer_eltdx()
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 modules.append(node.module)
             for mod in modules:
-                if mod == "app.plugin_api" or mod.startswith("app.plugin_api."):
+                if mod == "tradedag_sdk" or mod.startswith("tradedag_sdk."):
                     continue
                 if mod.split(".")[0] in forbidden_roots:
                     host_violations.append(f"{path.name} -> {mod}")

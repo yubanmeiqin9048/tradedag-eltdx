@@ -8,8 +8,8 @@ from queue import Queue
 from threading import Lock, Thread
 from typing import Any
 
-from app.plugin_api import Clock, Problem, Rejected, logger
-from app.plugin_api.market import StopSignal
+from tradedag_sdk import Clock, Problem, Rejected, logger
+from tradedag_sdk.market import StopSignal
 
 _REQUEST_TIMEOUT = 4.0
 

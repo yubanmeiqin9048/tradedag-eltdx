@@ -3,8 +3,8 @@ from decimal import Decimal
 from types import SimpleNamespace as Row
 
 import pytest
-from app.plugin_api import Rejected, Security
 from helpers import END, START, STOCK, Clock, bar, open_capability, record, sdk
+from tradedag_sdk import Rejected, Security
 
 SESSIONS = tuple(date(2026, 11, n) for n in (11, 12, 13, 16, 17, 18, 19))
 DAY = SESSIONS[-1]

@@ -4,8 +4,8 @@ from itertools import cycle
 from struct import unpack_from
 from typing import Any, Literal
 
-from app.plugin_api import Clock, Problem, Rejected, Security, etf_market_for, market_for, stock_market_for
-from app.plugin_api.sources import ObservedMember, SourceObservation, SourcesCapability, SourceStrategy, StopSignal
+from tradedag_sdk import Clock, Problem, Rejected, Security, etf_market_for, market_for, stock_market_for
+from tradedag_sdk.sources import ObservedMember, SourceObservation, SourcesCapability, SourceStrategy, StopSignal
 
 from .transport import Budget, RequestSlot
 from .values import BEIJING

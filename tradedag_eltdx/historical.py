@@ -5,7 +5,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
-from app.plugin_api import (
+from tradedag_sdk import (
     CapitalChanges,
     CorporateAction,
     HistoricalDailyBar,

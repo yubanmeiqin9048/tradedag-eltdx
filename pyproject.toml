@@ -20,12 +20,17 @@ Repository = "https://github.com/yubanmeiqin9048/tradedag-eltdx.git"
 eltdx = "tradedag_eltdx:Plugin"
 
 [project.optional-dependencies]
-dev = ["pytest>=8.3", "ruff>=0.11", "ty>=0.0.1"]
+dev = [
+  "pytest>=8.3",
+  "ruff>=0.11",
+  "ty>=0.0.1",
+  "tradedag-sdk @ git+https://github.com/yubanmeiqin9048/TradeDAG.git@master#subdirectory=packages/tradedag-sdk",
+]
 
 [tool.tradedag]
 plugin_id = "eltdx"
 name = "Eltdx 行情与选股"
-framework_version = 2
+framework_version = 3
 
 [tool.tradedag.capabilities]
 market = 5
@@ -37,7 +42,7 @@ include-package-data = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = [".", "../..", "tests"]
+pythonpath = [".", "tests"]
 addopts = ["--import-mode=append"]
 
 [tool.ruff]
@@ -46,9 +51,8 @@ line-length = 120
 
 [tool.ruff.lint]
 extend-select = ["B", "W", "PERF", "UP", "I", "SIM"]
-logger-objects = ["app.plugin_api.logger"]
+logger-objects = ["tradedag_sdk.logger"]
 
 [tool.ty.environment]
-python = "../../.venv"
 root = ["."]
-extra-paths = ["../..", "tests"]
+extra-paths = ["tests"]

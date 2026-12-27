@@ -3,8 +3,8 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
-from app.plugin_api import Problem, Quote, Rejected, Security, SecurityFacts
 from helpers import END, STOCK, Clock, open_capability, sdk
+from tradedag_sdk import Problem, Quote, Rejected, Security, SecurityFacts
 
 
 def _snapshot(code: str, **fields: object) -> SimpleNamespace:

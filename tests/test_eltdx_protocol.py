@@ -5,10 +5,10 @@ from types import SimpleNamespace as Row
 from unittest.mock import DEFAULT, Mock
 
 import pytest
-from app.plugin_api import Problem, Quote, Rejected, Security, logger
-from app.plugin_api.market import AuctionSession
 from eltdx.models import QuoteLevel, TradePage, TradeTick
 from helpers import END, START, STOCK, Clock, bar, load_transport_module, open_capability, record, sdk
+from tradedag_sdk import Problem, Quote, Rejected, Security, logger
+from tradedag_sdk.market import AuctionSession
 
 
 def test_dragon_board_date_coverage_and_duplicates() -> None:

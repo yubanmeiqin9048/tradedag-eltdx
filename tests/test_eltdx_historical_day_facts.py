@@ -5,10 +5,10 @@ from types import SimpleNamespace as Row
 from unittest.mock import Mock
 
 import pytest
-from app.plugin_api import HistoricalDayFacts, Problem, Rejected, Security
 from eltdx.exceptions import EltdxError, ResponseTimeoutError, TransportError
 from eltdx.models import AuctionPoint, AuctionSeries
 from helpers import BEIJING, END, STOCK, Clock, open_capability, record, sdk
+from tradedag_sdk import HistoricalDayFacts, Problem, Rejected, Security
 
 STAR = Security("SH", "688001")
 CHINEXT = Security("SZ", "300001")

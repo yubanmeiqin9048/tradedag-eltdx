@@ -6,8 +6,8 @@ from types import SimpleNamespace as Row
 from typing import Any
 from unittest.mock import DEFAULT, Mock
 
-from app.plugin_api import PluginContext, Security, load_plugin
-from app.plugin_api.market import MARKET_CAPABILITY_ID, MarketCapability
+from tradedag_sdk import PluginContext, Security, load_plugin
+from tradedag_sdk.market import MARKET_CAPABILITY_ID, MarketCapability
 
 BEIJING = timezone(timedelta(hours=8))
 START = datetime(2026, 11, 20, 9, 30, tzinfo=BEIJING)

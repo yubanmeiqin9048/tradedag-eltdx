@@ -4,13 +4,13 @@ from threading import Event
 from types import SimpleNamespace as Row
 
 import pytest
-from app.plugin_api import (
+from eltdx.exceptions import EltdxError, ResponseTimeoutError, TransportError
+from helpers import BEIJING, END, START, STOCK, Clock, open_capability, record, sdk
+from tradedag_sdk import (
     CorporateAction,
     Rejected,
     Security,
 )
-from eltdx.exceptions import EltdxError, ResponseTimeoutError, TransportError
-from helpers import BEIJING, END, START, STOCK, Clock, open_capability, record, sdk
 
 ETF = Security("SH", "510300")
 ETF_551 = Security("SH", "551000")

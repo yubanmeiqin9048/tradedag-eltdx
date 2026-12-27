@@ -6,9 +6,9 @@ from typing import Any
 from unittest.mock import MagicMock, Mock, call
 
 import pytest
-from app.plugin_api import PluginContext, Security, load_plugin, normalize_config
-from app.plugin_api.sources import SOURCES_CAPABILITY_ID, SourcesCapability, SourceStrategy
 from helpers import END, PLUGIN_DIR, START, Clock
+from tradedag_sdk import PluginContext, Security, load_plugin, normalize_config
+from tradedag_sdk.sources import SOURCES_CAPABILITY_ID, SourcesCapability, SourceStrategy
 
 
 def _start(client: Mock, board_codes: str = "") -> tuple[Any, SourcesCapability]:

@@ -4,8 +4,8 @@ from typing import Any, Literal
 from unittest.mock import Mock
 
 import pytest
-from app.plugin_api import InputSpec, Rejected
 from helpers import START, STOCK, Clock, bar, open_capability, record
+from tradedag_sdk import InputSpec, Rejected
 
 
 def _setup(

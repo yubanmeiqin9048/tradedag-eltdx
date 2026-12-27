@@ -1,7 +1,7 @@
 import re
 from typing import Any
 
-from app.plugin_api import (
+from tradedag_sdk import (
     ConfigField,
     ConfigValue,
     Plugin,

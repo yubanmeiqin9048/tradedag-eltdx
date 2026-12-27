@@ -2,10 +2,10 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace as Row
 
-from app.plugin_api import Quote, Security
 from eltdx.exceptions import EltdxError
 from eltdx.models import AuctionPoint, AuctionSeries
 from helpers import BEIJING, END, START, STOCK, Clock, open_capability, record, sdk
+from tradedag_sdk import Quote, Security
 
 
 def _point(

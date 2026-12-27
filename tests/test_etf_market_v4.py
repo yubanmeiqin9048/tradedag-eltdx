@@ -6,10 +6,10 @@ from typing import Any
 from unittest.mock import DEFAULT, MagicMock, Mock
 
 import pytest
-from app.plugin_api import InputSpec, Problem, Quote, Rejected, Security, SecurityFacts
 from eltdx.models import TradePage, TradeTick
 from eltdx.models.limit import SpecialLimitRecord
 from helpers import BEIJING, END, START, STOCK, Clock, open_capability, record, sdk
+from tradedag_sdk import InputSpec, Problem, Quote, Rejected, Security, SecurityFacts
 
 SH_ETF = Security("SH", "510300")
 SH_551_ETF = Security("SH", "551000")
@@ -1187,8 +1187,8 @@ def test_native_belong_board_reader_queries_symbol_belong_board_cmd(monkeypatch:
     import sys
     import types
 
-    from app.plugin_api import load_plugin
     from helpers import PLUGIN_DIR, load_transport_module
+    from tradedag_sdk import load_plugin
 
     plugin_cls = load_plugin(PLUGIN_DIR).plugin_class
     reader_mod = importlib.import_module(f"{plugin_cls.__module__.rsplit('.', 1)[0]}.reader")

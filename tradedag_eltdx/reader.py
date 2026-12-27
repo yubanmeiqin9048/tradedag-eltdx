@@ -6,7 +6,7 @@ from decimal import Decimal
 from itertools import cycle
 from typing import Any, Literal
 
-from app.plugin_api import (
+from tradedag_sdk import (
     Bar,
     BookLevel,
     CapitalChanges,
@@ -31,7 +31,7 @@ from app.plugin_api import (
     market_for,
     price_tick,
 )
-from app.plugin_api.market import AuctionResult, AuctionSession, DragonBoard, MarketCapability, StopSignal
+from tradedag_sdk.market import AuctionResult, AuctionSession, DragonBoard, MarketCapability, StopSignal
 
 from .historical import (
     CENT as _CENT,
@@ -510,7 +510,7 @@ class EltdxMarketCapability(MarketCapability):
         """
         按已收盘交易日逐股补齐普通 A 股封板状态；场内 ETF 不作猜测补算，直接返回 None。
         """
-        from app.plugin_api.market import LimitBasis
+        from tradedag_sdk.market import LimitBasis
 
         code = symbol(security)
         if is_etf_security(security):

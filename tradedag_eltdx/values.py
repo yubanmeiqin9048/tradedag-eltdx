@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import uuid4
 
-from app.plugin_api import (
+from tradedag_sdk import (
     Clock,
     Problem,
     Rejected,

@@ -1,21 +1,16 @@
 # tradedag-eltdx（3.0.0 行情与选股来源插件）
 
-`eltdx` 是 [TradeDAG](https://github.com/yubanmeiqin9048/TradeDAG) 的独立行情与选股来源插件。它提供沪深普通 A 股与二级市场竞价**场内 ETF**（沪市约定前缀末位 `0`、深市 `158`/`159`）的实时报价、五档盘口、开收盘最终竞价、实时 `IOPV`、辅助事实（名称、品种分类、当日回转属性 `t_plus_zero`、停牌与 ST 状态、股本、上市日期、所属行业、所属板块）、历史 K 线、多年份单日 1 分钟历史分时、按日历史分笔成交明细、不复权历史日线区间、除权除息与股本变动记录及候选名单，并支持沪深指数参考证券（沪市 `000xxx`/`880xxx`、深市 `399xxx`）的实时报价、基础事实与历史行情读取。需要 Python 3.14+ 以及支持通用插件框架 v2、`app.plugin_api.market` v5 和 `app.plugin_api.sources` v2 的 TradeDAG 工作台。
+`eltdx` 是 [TradeDAG](https://github.com/yubanmeiqin9048/TradeDAG) 的独立行情与选股来源插件。它提供沪深普通 A 股与二级市场竞价**场内 ETF**（沪市约定前缀末位 `0`、深市 `158`/`159`）的实时报价、五档盘口、开收盘最终竞价、实时 `IOPV`、辅助事实（名称、品种分类、当日回转属性 `t_plus_zero`、停牌与 ST 状态、股本、上市日期、所属行业、所属板块）、历史 K 线、多年份单日 1 分钟历史分时、按日历史分笔成交明细、不复权历史日线区间、除权除息与股本变动记录及候选名单，并支持沪深指数参考证券（沪市 `000xxx`/`880xxx`、深市 `399xxx`）的实时报价、基础事实与历史行情读取。需要 Python 3.14+ 以及支持通用插件框架 v3、`tradedag_sdk.market` v5 和 `tradedag_sdk.sources` v2 的 TradeDAG 工作台。
 
 插件身份、版本号、框架主版本、Python 版本要求、依赖、入口点与能力统一由根目录 `pyproject.toml`（`[project]`、`[project.entry-points."tradedag.plugins"]` 与 `[tool.tradedag]`）静态声明（`plugin_id = "eltdx"`、`market = 5`、`sources = 2`）。
 
 ## 安装与更新
 
-1. 本仓库是标准 Python 插件包（发行版名 `tradedag-eltdx`），可在工作台 **设置 → 插件管理 → 安装插件** 中通过 Git 仓库、ZIP 安装包或本地目录安装与升级；也可在工作台虚拟环境中直接安装（开发调试使用 `-e` 可编辑链接）：
-
-   ```powershell
-   .\.venv\Scripts\python.exe -m pip install -e plugins\eltdx
-   .\.venv\Scripts\python.exe -m app.plugin_api check plugins\eltdx
-   ```
+1. 本仓库是标准 Python 插件包（发行版名 `tradedag-eltdx`），可在工作台 **设置 → 插件管理 → 安装插件** 中通过 Git 仓库、ZIP 安装包或本地目录安装与升级；也可在目标 Python 环境中直接安装本仓库（开发调试使用 `-e` 可编辑安装）并运行离线契约检查：
 
    ```bash
-   ./.venv/bin/python -m pip install -e plugins/eltdx
-   ./.venv/bin/python -m app.plugin_api check plugins/eltdx
+   python -m pip install -e .
+   python -m tradedag_sdk check .
    ```
 
 2. 更新时可在保留原有配置与能力选用的前提下升级同 ID 插件；宿主先启动并验证新实例，切换后等待旧轮次和在途请求结束，再关闭旧实例的底层客户端。离线检查不会调用 `start()`，也不会导入 `eltdx` 或建立网络连接。
@@ -65,28 +60,13 @@
 
 ## 开发检查
 
-先初始化工作台开发环境并安装插件依赖。将插件放入 `<工作台>/plugins/eltdx/` 后，在插件目录用工作台虚拟环境运行：
-
-```powershell
-..\..\.venv\Scripts\python.exe -m pytest -q
-..\..\.venv\Scripts\ruff.exe check .
-..\..\.venv\Scripts\ruff.exe format --check .
-..\..\.venv\Scripts\ty.exe check --python ..\..\.venv\Scripts\python.exe
-```
+在插件仓库根目录创建并激活 Python 3.14+ 虚拟环境，安装开发依赖（含 `tradedag-sdk`、`pytest`、`ruff`、`ty`）后运行：
 
 ```bash
-../../.venv/bin/python -m pytest -q
-../../.venv/bin/ruff check .
-../../.venv/bin/ruff format --check .
-../../.venv/bin/ty check --python ../../.venv/bin/python
-```
-
-在工作台根目录运行离线契约检查：
-
-```powershell
-.\.venv\Scripts\python.exe -m app.plugin_api check plugins\eltdx
-```
-
-```bash
-./.venv/bin/python -m app.plugin_api check plugins/eltdx
+python -m pip install -e ".[dev]"
+ruff check .
+ruff format --check .
+ty check
+python -m tradedag_sdk check .
+python -m pytest -q
 ```

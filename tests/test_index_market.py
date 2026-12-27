@@ -3,8 +3,8 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
-from app.plugin_api import InputSpec, Quote, Rejected, Security, SecurityFacts
 from helpers import BEIJING, END, START, STOCK, Clock, open_capability, sdk
+from tradedag_sdk import InputSpec, Quote, Rejected, Security, SecurityFacts
 
 HS300 = Security("SH", "000300")
 SSEC = Security("SH", "000001")

@@ -4,10 +4,10 @@ from threading import Event
 from types import SimpleNamespace as Row
 
 import pytest
-from app.plugin_api import HistoricalTradeTick, Rejected, Security
 from eltdx.exceptions import EltdxError, ResponseTimeoutError, TransportError
 from eltdx.models import TradeBatch, TradePage, TradeTick
 from helpers import BEIJING, END, START, STOCK, Clock, open_capability, sdk
+from tradedag_sdk import HistoricalTradeTick, Rejected, Security
 
 ETF = Security("SH", "510300")
 ETF_551 = Security("SH", "551000")
