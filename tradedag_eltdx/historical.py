@@ -143,16 +143,18 @@ def bar_interval(raw: Any, period: str) -> tuple[datetime, datetime]:
     at = raw.time.astimezone(BEIJING)
     if period == "day":
         return datetime.combine(at.date(), time(9, 30), BEIJING), datetime.combine(at.date(), time(15), BEIJING)
+    # TDX 0x052d 原始分钟线时刻（eltdx bar_time="start" 透传）实际为周期右端点（如 1m 09:31–11:30、13:01–15:00）。
     duration = int(period[:-1])
-    end = at + timedelta(minutes=duration)
+    start = at - timedelta(minutes=duration)
     for start_time, end_time in ((time(9, 30), time(11, 30)), (time(13), time(15))):
-        start = datetime.combine(at.date(), start_time, BEIJING)
+        session_start = datetime.combine(at.date(), start_time, BEIJING)
+        session_end = datetime.combine(at.date(), end_time, BEIJING)
         if (
-            start <= at
-            and end <= datetime.combine(at.date(), end_time, BEIJING)
-            and not (at - start).total_seconds() % (duration * 60)
+            session_start <= start
+            and at <= session_end
+            and not (start - session_start).total_seconds() % (duration * 60)
         ):
-            return at, end
+            return start, at
     raise ValueError("分钟 K 线超出周期交易区间。")
 
 

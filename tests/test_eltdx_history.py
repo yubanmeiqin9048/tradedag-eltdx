@@ -62,9 +62,14 @@ def test_daily_history_uses_actual_rows_only_and_converts_volume_lots_to_shares(
 def test_adjustment_wire_mapping(adjust: Literal["none", "forward", "backward"], wire: str) -> None:
     clock, _, bars, calls, read, plugin = _setup("5m", adjust, count=3)
     try:
-        bars.extend(bar(clock.at - timedelta(minutes=n)) for n in [15, 10, 5])
+        bars.extend(bar(clock.at - timedelta(minutes=n)) for n in [10, 5, 0])
         history = read()
         assert len(history.bars) == 3
+        assert [(b.start.hour, b.start.minute, b.end.hour, b.end.minute) for b in history.bars] == [
+            (9, 45, 9, 50),
+            (9, 50, 9, 55),
+            (9, 55, 10, 0),
+        ]
         assert calls == [(0, 3, wire)]
     finally:
         plugin.close()
@@ -87,16 +92,29 @@ def test_session_end_is_inclusive_and_rejects_out_of_session_minute_bars(
 ) -> None:
     clock, _, bars, _, read, plugin = _setup(period, "backward", count=1)
     try:
-        clock.at = clock.at.replace(year=2027, hour=11, minute=30)
-        bars.append(bar(clock.at - timedelta(minutes=minutes)))
-        item = read().bars[-1]
-        assert item.complete and item.end == clock.at
+        clock.at = clock.at.replace(year=2027, hour=15, minute=0)
+        for end_at in (
+            clock.at.replace(hour=9, minute=30) + timedelta(minutes=minutes),
+            clock.at.replace(hour=11, minute=30),
+            clock.at.replace(hour=13, minute=0) + timedelta(minutes=minutes),
+            clock.at.replace(hour=15, minute=0),
+        ):
+            bars.clear()
+            bars.append(bar(end_at))
+            item = read().bars[-1]
+            assert item.complete and item.start == end_at - timedelta(minutes=minutes) and item.end == end_at
 
-        bars.clear()
-        bars.append(bar(clock.at.replace(hour=12, minute=0)))
-        with pytest.raises(Rejected) as invalid:
-            read()
-        assert invalid.value.problem.code == "read_failed"
+        for bad_at in (
+            clock.at.replace(hour=9, minute=30),
+            clock.at.replace(hour=12, minute=0),
+            clock.at.replace(hour=13, minute=0),
+            clock.at.replace(hour=15, minute=0) + timedelta(minutes=minutes),
+        ):
+            bars.clear()
+            bars.append(bar(bad_at))
+            with pytest.raises(Rejected) as invalid:
+                read()
+            assert invalid.value.problem.code == "read_failed"
     finally:
         plugin.close()
 
@@ -127,7 +145,7 @@ def test_history_short_differs_from_incomplete_page_transport_failure() -> None:
 def test_slow_second_page_preserves_first_page_live_bar_receipt_stamp() -> None:
     clock, client, bars, _, read, plugin = _setup("1m", "none", True, count=2)
     try:
-        bars.extend([bar(clock.at - timedelta(minutes=1)), bar(clock.at)])
+        bars.extend([bar(clock.at), bar(clock.at + timedelta(minutes=1))])
         first_page_at = clock.at
         original = client.bars.get.side_effect
 
@@ -141,7 +159,12 @@ def test_slow_second_page_preserves_first_page_live_bar_receipt_stamp() -> None:
 
         client.bars.get.side_effect = short_pages
         history = read()
+        assert history.bars[0].complete is True
+        assert history.bars[0].start == first_page_at - timedelta(minutes=1)
+        assert history.bars[0].end == first_page_at
         assert history.bars[-1].complete is False
+        assert history.bars[-1].start == first_page_at
+        assert history.bars[-1].end == first_page_at + timedelta(minutes=1)
         assert history.stamp.received_at == first_page_at
     finally:
         plugin.close()

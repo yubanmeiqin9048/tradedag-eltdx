@@ -299,7 +299,7 @@ def test_short_intermediate_pages_under_800_continue_until_empty_page() -> None:
     minute_pages = {
         0: [
             _kline(
-                datetime(2026, 11, 20, 9, 30, tzinfo=BEIJING),
+                datetime(2026, 11, 20, 9, 31, tzinfo=BEIJING),
                 open_milli=10300,
                 high_milli=10350,
                 low_milli=10280,
@@ -308,7 +308,7 @@ def test_short_intermediate_pages_under_800_continue_until_empty_page() -> None:
         ],
         1: [
             _kline(
-                datetime(2026, 11, 19, 9, 31, tzinfo=BEIJING),
+                datetime(2026, 11, 19, 9, 32, tzinfo=BEIJING),
                 open_milli=10150,
                 high_milli=10220,
                 low_milli=10130,
@@ -317,14 +317,14 @@ def test_short_intermediate_pages_under_800_continue_until_empty_page() -> None:
         ],
         2: [
             _kline(
-                datetime(2026, 11, 18, 14, 59, tzinfo=BEIJING),
+                datetime(2026, 11, 18, 15, 0, tzinfo=BEIJING),
                 open_milli=9980,
                 high_milli=10020,
                 low_milli=9970,
                 close_milli=10000,
             ),
             _kline(
-                datetime(2026, 11, 19, 9, 30, tzinfo=BEIJING),
+                datetime(2026, 11, 19, 9, 31, tzinfo=BEIJING),
                 open_milli=10100,
                 high_milli=10160,
                 low_milli=10080,
@@ -640,7 +640,7 @@ def test_intraday_bars_prefers_native_1m_ohlc_when_within_window() -> None:
 
     bars = [
         _kline(
-            datetime(prev_day.year, prev_day.month, prev_day.day, 14, 59, tzinfo=BEIJING),
+            datetime(prev_day.year, prev_day.month, prev_day.day, 15, 0, tzinfo=BEIJING),
             open_milli=10000,
             high_milli=10050,
             low_milli=9980,
@@ -649,7 +649,7 @@ def test_intraday_bars_prefers_native_1m_ohlc_when_within_window() -> None:
             amount=10020.0,
         ),
         _kline(
-            datetime(target_day.year, target_day.month, target_day.day, 9, 30, tzinfo=BEIJING),
+            datetime(target_day.year, target_day.month, target_day.day, 9, 31, tzinfo=BEIJING),
             open_milli=10100,
             high_milli=10180,
             low_milli=10080,
@@ -658,7 +658,7 @@ def test_intraday_bars_prefers_native_1m_ohlc_when_within_window() -> None:
             amount=25375.0,
         ),
         _kline(
-            datetime(target_day.year, target_day.month, target_day.day, 9, 31, tzinfo=BEIJING),
+            datetime(target_day.year, target_day.month, target_day.day, 9, 32, tzinfo=BEIJING),
             open_milli=10150,
             high_milli=10200,
             low_milli=10120,
@@ -667,7 +667,7 @@ def test_intraday_bars_prefers_native_1m_ohlc_when_within_window() -> None:
             amount=30570.0,
         ),
         _kline(
-            datetime(next_day.year, next_day.month, next_day.day, 9, 30, tzinfo=BEIJING),
+            datetime(next_day.year, next_day.month, next_day.day, 9, 31, tzinfo=BEIJING),
             open_milli=10200,
             high_milli=10250,
             low_milli=10180,
@@ -719,8 +719,8 @@ def test_intraday_bars_stitches_target_day_split_across_multiple_1m_pages() -> N
         rows: list[Row] = []
         for start_h, start_m in ((9, 30), (13, 0)):
             anchor = datetime(day.year, day.month, day.day, start_h, start_m, tzinfo=BEIJING)
-            for minute in range(120):
-                milli = base_milli + minute
+            for minute in range(1, 121):
+                milli = base_milli + minute - 1
                 rows.append(
                     _kline(
                         anchor + timedelta(minutes=minute),
@@ -736,7 +736,7 @@ def test_intraday_bars_stitches_target_day_split_across_multiple_1m_pages() -> N
 
     all_bars = [
         _kline(
-            datetime(prev_day.year, prev_day.month, prev_day.day, 14, 59, tzinfo=BEIJING),
+            datetime(prev_day.year, prev_day.month, prev_day.day, 15, 0, tzinfo=BEIJING),
             open_milli=9900,
             high_milli=9950,
             low_milli=9880,
@@ -784,14 +784,14 @@ def test_intraday_bars_returns_empty_ohlc_when_suspended_day_bracketed_by_1m_win
     client.bars.get.return_value = record(
         bars=[
             _kline(
-                datetime(2026, 11, 17, 14, 59, tzinfo=BEIJING),
+                datetime(2026, 11, 17, 15, 0, tzinfo=BEIJING),
                 open_milli=10000,
                 high_milli=10010,
                 low_milli=9990,
                 close_milli=10000,
             ),
             _kline(
-                datetime(2026, 11, 19, 9, 30, tzinfo=BEIJING),
+                datetime(2026, 11, 19, 9, 31, tzinfo=BEIJING),
                 open_milli=10200,
                 high_milli=10250,
                 low_milli=10180,
@@ -817,7 +817,7 @@ def test_intraday_bars_falls_back_to_minutes_history_when_target_day_straddles_o
     client = sdk()
     straddling_1m_bars = [
         _kline(
-            datetime(target_day.year, target_day.month, target_day.day, 13, 30, tzinfo=BEIJING),
+            datetime(target_day.year, target_day.month, target_day.day, 13, 31, tzinfo=BEIJING),
             open_milli=10360,
             high_milli=10400,
             low_milli=10340,
@@ -825,14 +825,14 @@ def test_intraday_bars_falls_back_to_minutes_history_when_target_day_straddles_o
             last_close_price_milli=10350,
         ),
         _kline(
-            datetime(target_day.year, target_day.month, target_day.day, 14, 59, tzinfo=BEIJING),
+            datetime(target_day.year, target_day.month, target_day.day, 15, 0, tzinfo=BEIJING),
             open_milli=10420,
             high_milli=10450,
             low_milli=10400,
             close_milli=10440,
         ),
         _kline(
-            datetime(next_day.year, next_day.month, next_day.day, 9, 30, tzinfo=BEIJING),
+            datetime(next_day.year, next_day.month, next_day.day, 9, 31, tzinfo=BEIJING),
             open_milli=10450,
             high_milli=10500,
             low_milli=10430,
@@ -879,7 +879,7 @@ def test_intraday_bars_falls_back_to_240_point_minutes_history_for_multi_year_st
         return [Row(exchange="sz", code="000001", name="平安银行", category="a_share", multiple=100, decimal=2)]
 
     recent_bar = _kline(
-        datetime(2026, 11, 19, 9, 30, tzinfo=BEIJING),
+        datetime(2026, 11, 19, 15, 0, tzinfo=BEIJING),
         open_milli=10000,
         high_milli=10100,
         low_milli=9950,
