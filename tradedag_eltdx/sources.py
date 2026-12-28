@@ -5,7 +5,14 @@ from struct import unpack_from
 from typing import Any, Literal
 
 from tradedag_sdk import Clock, Problem, Rejected, Security, etf_market_for, market_for, stock_market_for
-from tradedag_sdk.sources import ObservedMember, SourceObservation, SourcesCapability, SourceStrategy, StopSignal
+from tradedag_sdk.sources import (
+    ObservedMember,
+    SourceObservation,
+    SourceReadMode,
+    SourcesCapability,
+    SourceStrategy,
+    StopSignal,
+)
 
 from .transport import Budget, RequestSlot
 from .values import BEIJING
@@ -140,11 +147,13 @@ class EltdxSourcesCapability(SourcesCapability):
         deadline: datetime,
         *,
         observed: tuple[ObservedMember, ...] = (),
+        mode: SourceReadMode = "live",
         stop: StopSignal | None = None,
     ) -> SourceObservation:
         """
         读取一次完整名单，失败时返回脱敏问题并使用宿主默认重试间隔；超时仅依据真实墙钟与 `deadline`。
         """
+        del observed, mode
         as_of_bj = as_of.astimezone(BEIJING)
         today_bj = self._clock.now().astimezone(BEIJING).date()
         if trading_date != as_of_bj.date() or trading_date > today_bj:
@@ -173,4 +182,10 @@ class EltdxSourcesCapability(SourcesCapability):
             members = self._slot.run(deadline, collect, stop=stop)
         except Rejected as exc:
             return SourceObservation("failed", problem=exc.problem)
-        return SourceObservation("complete", members=members, received_at=as_of_bj, replace=True)
+        return SourceObservation(
+            "complete",
+            members=members,
+            received_at=as_of_bj,
+            available_at=as_of_bj,
+            replace=True,
+        )

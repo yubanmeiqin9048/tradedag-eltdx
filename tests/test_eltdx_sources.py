@@ -43,7 +43,7 @@ def test_all_market_returns_both_exchanges_and_only_supported_a_shares() -> None
         assert result.status == "complete"
         assert result.members == (star, growth, Security("SZ", "000001"))
         assert [member.name for member in result.members] == ["科创样本", "创业样本", None]
-        assert result.received_at == START and result.replace
+        assert result.received_at == START and result.available_at == START and result.replace
         assert client.codes.count.call_args_list == [call("sh"), call("sz")]
         assert client.codes.list.call_args_list == [
             call("sh", start=0, limit=1600),
@@ -156,6 +156,7 @@ def test_historical_trading_date_succeeds_with_matching_as_of_and_real_wall_cloc
         assert result.status == "complete"
         assert result.members == (Security("SH", "600519", name="贵州茅台"), Security("SZ", "000001", name="平安银行"))
         assert result.received_at == historical_as_of_bj
+        assert result.available_at == historical_as_of_bj
         assert result.received_at is not None and result.received_at.utcoffset() == timedelta(hours=8)
         assert result.replace is True
 

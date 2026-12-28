@@ -1,8 +1,8 @@
-# tradedag-eltdx（3.0.0 行情与选股来源插件）
+# tradedag-eltdx（4.0.0 行情与选股来源插件）
 
-`eltdx` 是 [TradeDAG](https://github.com/yubanmeiqin9048/TradeDAG) 的独立行情与选股来源插件。它提供沪深普通 A 股与二级市场竞价**场内 ETF**（沪市约定前缀末位 `0`、深市 `158`/`159`）的实时报价、五档盘口、开收盘最终竞价、实时 `IOPV`、辅助事实（名称、品种分类、当日回转属性 `t_plus_zero`、停牌与 ST 状态、股本、上市日期、所属行业、所属板块）、历史 K 线、多年份单日 1 分钟历史分时、按日历史分笔成交明细、不复权历史日线区间、除权除息与股本变动记录及候选名单，并支持沪深指数参考证券（沪市 `000xxx`/`880xxx`、深市 `399xxx`）的实时报价、基础事实与历史行情读取。需要 Python 3.14+ 以及支持通用插件框架 v3、`tradedag_sdk.market` v5 和 `tradedag_sdk.sources` v2 的 TradeDAG 工作台。
+`eltdx` 是 [TradeDAG](https://github.com/yubanmeiqin9048/TradeDAG) 的独立行情与选股来源插件。它提供沪深普通 A 股与二级市场竞价**场内 ETF**（沪市约定前缀末位 `0`、深市 `158`/`159`）的实时报价、五档盘口、开收盘最终竞价、实时 `IOPV`、辅助事实（名称、品种分类、当日回转属性 `t_plus_zero`、停牌与 ST 状态、股本、上市日期、所属行业、所属板块）、历史 K 线、多年份单日 1 分钟历史分时、按日历史分笔成交明细、不复权历史日线区间、除权除息与股本变动记录及候选名单，并支持沪深指数参考证券（沪市 `000xxx`/`880xxx`、深市 `399xxx`）的实时报价、基础事实与历史行情读取。需要 Python 3.14+ 以及支持通用插件框架 v3、`tradedag_sdk.market` v5 和 `tradedag_sdk.sources` v3 的 TradeDAG 工作台。
 
-插件身份、版本号、框架主版本、Python 版本要求、依赖、入口点与能力统一由根目录 `pyproject.toml`（`[project]`、`[project.entry-points."tradedag.plugins"]` 与 `[tool.tradedag]`）静态声明（`plugin_id = "eltdx"`、`market = 5`、`sources = 2`）。
+插件身份、版本号、框架主版本、Python 版本要求、依赖、入口点与能力统一由根目录 `pyproject.toml`（`[project]`、`[project.entry-points."tradedag.plugins"]` 与 `[tool.tradedag]`）静态声明（`plugin_id = "eltdx"`、`market = 5`、`sources = 3`）。
 
 ## 安装与更新
 
