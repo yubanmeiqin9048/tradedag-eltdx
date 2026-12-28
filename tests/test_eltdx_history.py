@@ -168,3 +168,39 @@ def test_slow_second_page_preserves_first_page_live_bar_receipt_stamp() -> None:
         assert history.stamp.received_at == first_page_at
     finally:
         plugin.close()
+
+
+@pytest.mark.parametrize(("period", "minutes"), [("1m", 1), ("5m", 5), ("15m", 15), ("30m", 30), ("60m", 60)])
+def test_midday_break_normalizes_trailing_1300_morning_close_bar(
+    period: Literal["1m", "5m", "15m", "30m", "60m"], minutes: int
+) -> None:
+    clock, _, bars, _, read, plugin = _setup(period, "none", count=2)
+    try:
+        clock.at = clock.at.replace(hour=11, minute=56)
+        morning_close = clock.at.replace(hour=11, minute=30)
+        prev_bar_end = morning_close - timedelta(minutes=minutes)
+        midday_alias = clock.at.replace(hour=13, minute=0)
+        bars.extend([bar(prev_bar_end, close=10.1), bar(midday_alias, close=10.2)])
+
+        history = read()
+        assert len(history.bars) == 2
+        assert history.bars[0].end == prev_bar_end
+        assert history.bars[1].complete is True
+        assert history.bars[1].start == prev_bar_end
+        assert history.bars[1].end == morning_close
+        assert history.bars[1].close == Decimal("10.2")
+
+        bars.clear()
+        bars.extend([bar(morning_close, close=10.1), bar(midday_alias, close=10.2)])
+        with pytest.raises(Rejected) as duplicate_midday:
+            read()
+        assert duplicate_midday.value.problem.code == "read_failed"
+
+        bars.clear()
+        bars.append(bar(midday_alias - timedelta(days=1), close=10.1))
+        bars.append(bar(prev_bar_end, close=10.2))
+        with pytest.raises(Rejected) as historical_1300:
+            read()
+        assert historical_1300.value.problem.code == "read_failed"
+    finally:
+        plugin.close()

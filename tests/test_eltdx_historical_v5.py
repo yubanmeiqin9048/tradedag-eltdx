@@ -1044,3 +1044,86 @@ def test_market_v5_optional_stubs_follow_contract() -> None:
         assert unsupported.value.problem.code == "unsupported"
     finally:
         plugin.close()
+
+
+def test_intraday_bars_handles_midday_1300_alias_and_skips_1m_for_old_dates() -> None:
+    midday = datetime(2026, 12, 28, 11, 56, tzinfo=BEIJING)
+    deadline = midday + timedelta(minutes=1)
+    prev_day = date(2026, 12, 24)
+    recent_day = date(2026, 12, 25)
+    old_day = date(2023, 12, 25)
+    client = sdk()
+    client.bars.get.side_effect = lambda code, **kwargs: record(
+        bars=[
+            _kline(
+                datetime(prev_day.year, prev_day.month, prev_day.day, 15, 0, tzinfo=BEIJING),
+                open_milli=10000,
+                high_milli=10020,
+                low_milli=9990,
+                close_milli=10010,
+            ),
+            _kline(
+                datetime(recent_day.year, recent_day.month, recent_day.day, 9, 31, tzinfo=BEIJING),
+                open_milli=10050,
+                high_milli=10080,
+                low_milli=10030,
+                close_milli=10060,
+            ),
+            _kline(
+                datetime(recent_day.year, recent_day.month, recent_day.day, 15, 0, tzinfo=BEIJING),
+                open_milli=10060,
+                high_milli=10100,
+                low_milli=10040,
+                close_milli=10090,
+            ),
+            _kline(
+                datetime(2026, 12, 28, 11, 29, tzinfo=BEIJING),
+                open_milli=10090,
+                high_milli=10120,
+                low_milli=10080,
+                close_milli=10100,
+            ),
+            _kline(
+                datetime(2026, 12, 28, 13, 0, tzinfo=BEIJING),
+                open_milli=10100,
+                high_milli=10130,
+                low_milli=10090,
+                close_milli=10120,
+            ),
+        ]
+        if kwargs["start"] == 0
+        else []
+    )
+    client.minutes.history.return_value = Row(
+        exchange="sz",
+        code="000001",
+        market_id=0,
+        trading_date=old_day,
+        prev_close=9.50,
+        open_price=None,
+        points=tuple(_minute_points(old_day, base_milli=9520, step_milli=10, volume=4)),
+    )
+    plugin, cap = open_capability(Clock(midday), client)
+    try:
+        recent = cap.intraday_bars(STOCK, recent_day, deadline)
+        assert recent.series_kind == "ohlc"
+        assert recent.previous_close == Decimal("10.01")
+        assert [b.close for b in recent.bars] == [Decimal("10.06"), Decimal("10.09")]
+
+        today = cap.intraday_bars(STOCK, midday.date(), deadline)
+        assert today.series_kind == "ohlc"
+        assert today.previous_close == Decimal("10.09")
+        assert [(b.start.hour, b.start.minute, b.end.hour, b.end.minute) for b in today.bars] == [
+            (11, 28, 11, 29),
+            (11, 29, 11, 30),
+        ]
+        assert today.bars[-1].close == Decimal("10.12")
+
+        client.bars.get.reset_mock()
+        historical = cap.intraday_bars(STOCK, old_day, deadline)
+        assert historical.series_kind == "tick_series"
+        assert len(historical.bars) == 240
+        client.bars.get.assert_not_called()
+        client.minutes.history.assert_called_once_with("sz000001", old_day)
+    finally:
+        plugin.close()

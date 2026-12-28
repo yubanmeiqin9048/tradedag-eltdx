@@ -139,11 +139,52 @@ def parse_date_value(value: Any) -> date | None:
     return None
 
 
-def bar_interval(raw: Any, period: str) -> tuple[datetime, datetime]:
+def has_preceding_morning_close(bars: Any) -> bool:
+    if len(bars) < 2:
+        return False
+    prev_at = bars[-2].time.astimezone(BEIJING)
+    last_at = bars[-1].time.astimezone(BEIJING)
+    return prev_at.date() == last_at.date() and prev_at.time() == time(11, 30)
+
+
+def _normalize_midday_close_alias(
+    at: datetime,
+    *,
+    now_bj: datetime | None,
+    is_latest: bool,
+    preceded_by_morning_close: bool,
+) -> datetime:
+    if (
+        is_latest
+        and not preceded_by_morning_close
+        and now_bj is not None
+        and at.time() == time(13, 0)
+        and at.date() == now_bj.date()
+        and time(11, 29) <= now_bj.time() <= time(13, 1)
+    ):
+        return datetime.combine(at.date(), time(11, 30), BEIJING)
+    return at
+
+
+def bar_interval(
+    raw: Any,
+    period: str,
+    *,
+    now_bj: datetime | None = None,
+    is_latest: bool = False,
+    preceded_by_morning_close: bool = False,
+) -> tuple[datetime, datetime]:
     at = raw.time.astimezone(BEIJING)
     if period == "day":
         return datetime.combine(at.date(), time(9, 30), BEIJING), datetime.combine(at.date(), time(15), BEIJING)
     # TDX 0x052d 原始分钟线时刻（eltdx bar_time="start" 透传）实际为周期右端点（如 1m 09:31–11:30、13:01–15:00）。
+    # 午休时段 TDX 服务端会将当日上午最后一根收盘 K 线（11:30）临时标为 13:00，待午盘开市后恢复为 11:30。
+    at = _normalize_midday_close_alias(
+        at,
+        now_bj=now_bj,
+        is_latest=is_latest,
+        preceded_by_morning_close=preceded_by_morning_close,
+    )
     duration = int(period[:-1])
     start = at - timedelta(minutes=duration)
     for start_time, end_time in ((time(9, 30), time(11, 30)), (time(13), time(15))):
@@ -341,6 +382,7 @@ def _intraday_from_1m_bars(
     ident: Security,
     code: str,
     trading_date: date,
+    now_bj: datetime,
     tick: Decimal,
     index_mode: bool,
     stamp_factory: Callable[[], Stamp],
@@ -368,9 +410,18 @@ def _intraday_from_1m_bars(
         check_identity(page, ident)
         if not page.bars:
             break
-        for raw in reversed(page.bars):
-            start, end = bar_interval(raw, "1m")
+        preceded_by_morning_close = offset == 0 and has_preceding_morning_close(page.bars)
+        earliest_day: date | None = None
+        for idx, raw in enumerate(reversed(page.bars)):
+            start, end = bar_interval(
+                raw,
+                "1m",
+                now_bj=now_bj,
+                is_latest=(offset == 0 and idx == 0),
+                preceded_by_morning_close=preceded_by_morning_close,
+            )
             bar_day = start.date()
+            earliest_day = bar_day
             if bar_day > trading_date:
                 seen_newer = True
                 continue
@@ -386,8 +437,11 @@ def _intraday_from_1m_bars(
             break
         if seen_older:
             break
-        earliest_day = bar_interval(page.bars[0], "1m")[0].date()
-        if not day_bars and (earliest_day - trading_date).days > _ONE_MINUTE_WINDOW_CALENDAR_DAYS:
+        if (
+            not day_bars
+            and earliest_day is not None
+            and (earliest_day - trading_date).days > _ONE_MINUTE_WINDOW_CALENDAR_DAYS
+        ):
             break
         offset += len(page.bars)
 
@@ -485,23 +539,26 @@ def read_intraday_bars(
     security: Security,
     code: str,
     trading_date: date,
+    now_bj: datetime,
     stamp_factory: Callable[[], Stamp],
     budget: Budget,
 ) -> HistoricalIntraday:
     tick = price_tick(security)
     index_mode = is_index_security(security)
-    recent = _intraday_from_1m_bars(
-        client,
-        ident=security,
-        code=code,
-        trading_date=trading_date,
-        tick=tick,
-        index_mode=index_mode,
-        stamp_factory=stamp_factory,
-        budget=budget,
-    )
-    if recent is not None:
-        return recent
+    if (now_bj.date() - trading_date).days <= _ONE_MINUTE_WINDOW_CALENDAR_DAYS:
+        recent = _intraday_from_1m_bars(
+            client,
+            ident=security,
+            code=code,
+            trading_date=trading_date,
+            now_bj=now_bj,
+            tick=tick,
+            index_mode=index_mode,
+            stamp_factory=stamp_factory,
+            budget=budget,
+        )
+        if recent is not None:
+            return recent
     return _intraday_from_minutes_history(
         client,
         ident=security,

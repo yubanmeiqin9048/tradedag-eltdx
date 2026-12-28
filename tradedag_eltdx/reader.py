@@ -59,6 +59,7 @@ from .historical import (
 )
 from .historical import (
     Prices,
+    has_preceding_morning_close,
     read_capital_changes,
     read_daily_bars_range,
     read_historical_day_facts,
@@ -1344,8 +1345,16 @@ class EltdxMarketCapability(MarketCapability):
                 check_identity(page, security)
                 if not page.bars:
                     raise Rejected(Problem("history_short", "实际 K 线根数不足。", subject=security))
-                for raw in reversed(page.bars):
-                    start, end = _interval(raw, spec.period)
+                page_now_bj = received.received_at.astimezone(BEIJING)
+                preceded_by_morning_close = offset == 0 and has_preceding_morning_close(page.bars)
+                for idx, raw in enumerate(reversed(page.bars)):
+                    start, end = _interval(
+                        raw,
+                        spec.period,
+                        now_bj=page_now_bj,
+                        is_latest=(offset == 0 and idx == 0),
+                        preceded_by_morning_close=preceded_by_morning_close,
+                    )
                     complete = end <= as_of_bj
                     if complete or (spec.include_in_progress and start <= as_of_bj < end and self.clock.now() < end):
                         if not complete:
@@ -1391,6 +1400,7 @@ class EltdxMarketCapability(MarketCapability):
                 security=ident,
                 code=code,
                 trading_date=trading_date,
+                now_bj=self.clock.now().astimezone(BEIJING),
                 stamp_factory=self._stamp,
                 budget=budget,
             )
