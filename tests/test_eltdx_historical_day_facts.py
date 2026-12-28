@@ -1,5 +1,7 @@
+import ast
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from http.client import RemoteDisconnected
 from threading import Event
 from types import SimpleNamespace as Row
 from unittest.mock import Mock
@@ -7,8 +9,8 @@ from unittest.mock import Mock
 import pytest
 from eltdx.exceptions import EltdxError, ResponseTimeoutError, TransportError
 from eltdx.models import AuctionPoint, AuctionSeries
-from helpers import BEIJING, END, STOCK, Clock, open_capability, record, sdk
-from tradedag_sdk import HistoricalDayFacts, Problem, Rejected, Security
+from helpers import BEIJING, END, PLUGIN_DIR, STOCK, Clock, open_capability, record, sdk
+from tradedag_sdk import HistoricalDayFacts, Problem, Rejected, Security, load_plugin
 
 STAR = Security("SH", "688001")
 CHINEXT = Security("SZ", "300001")
@@ -682,7 +684,7 @@ def test_historical_day_facts_reads_closed_day_money_flow_from_daily_or_60d_hist
 
 
 def test_historical_day_facts_isolates_per_security_per_subfeature_soft_failures() -> None:
-    target_day = date(2025, 3, 10)
+    target_day = date(2026, 11, 10)
     client = _silent_client()
     client.codes.list.side_effect = lambda market, start=0, limit=1600: (
         []
@@ -757,7 +759,7 @@ def test_historical_day_facts_isolates_per_security_per_subfeature_soft_failures
         return Row(
             code="sh688001",
             days=days,
-            rows=({"N001": "2025-03-10", "N002": "688001", "N004": "0"},),
+            rows=({"N001": target_day.isoformat(), "N002": "688001", "N004": "0"},),
         )
 
     client.helpers.daily_price_limits.side_effect = limits_side_effect
@@ -803,8 +805,6 @@ def test_historical_day_facts_isolates_per_security_per_subfeature_soft_failures
         ("corporate.capital_changes", OSError("connection lost"), "read_failed"),
         ("trades.opening_match_history", ResponseTimeoutError("timed out"), "timeout"),
         ("auctions.series", TimeoutError("timed out"), "timeout"),
-        ("money_flow.daily", TransportError("money flow transport down"), "read_failed"),
-        ("money_flow.history", ResponseTimeoutError("money flow history timed out"), "timeout"),
     ],
 )
 def test_historical_day_facts_propagates_transport_and_timeout_failures(
@@ -833,9 +833,239 @@ def test_historical_day_facts_propagates_transport_and_timeout_failures(
         plugin.close()
 
 
+def test_historical_day_facts_prunes_money_flow_windows() -> None:
+    client = _silent_client()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else [Row(exchange="sh", code="688001", name="华兴源创", category="a_share", multiple=100, decimal=2)]
+        if market == "sh"
+        else []
+    )
+    clock = Clock(datetime(2026, 11, 20, 16, 0, tzinfo=BEIJING))
+    deadline = clock.now() + timedelta(minutes=1)
+    plugin, cap = open_capability(clock, client)
+    try:
+        cap.historical_day_facts((STAR,), date(2026, 11, 5), deadline)
+        client.money_flow.daily.assert_called_once_with("sh688001")
+        client.money_flow.history.assert_called_once_with("sh688001", days=60)
+
+        client.money_flow.daily.reset_mock()
+        client.money_flow.history.reset_mock()
+        cap.historical_day_facts((STAR,), date(2026, 11, 4), deadline)
+        client.money_flow.daily.assert_not_called()
+        client.money_flow.history.assert_called_once_with("sh688001", days=60)
+
+        client.money_flow.daily.reset_mock()
+        client.money_flow.history.reset_mock()
+        cap.historical_day_facts((STAR,), date(2026, 7, 23), deadline)
+        client.money_flow.daily.assert_not_called()
+        client.money_flow.history.assert_called_once_with("sh688001", days=60)
+
+        client.money_flow.daily.reset_mock()
+        client.money_flow.history.reset_mock()
+        out_old = _facts(cap.historical_day_facts((STAR,), date(2026, 7, 22), deadline), STAR)
+        assert out_old.daily_main_net_inflow is None
+        client.money_flow.daily.assert_not_called()
+        client.money_flow.history.assert_not_called()
+    finally:
+        plugin.close()
+
+
+@pytest.mark.parametrize(
+    ("failing_method", "exc", "expected_error_code"),
+    [
+        ("daily", TransportError("secret-daily-token"), "TransportError"),
+        ("history", RemoteDisconnected("secret-remote-response"), "RemoteDisconnected"),
+        ("history", ResponseTimeoutError("secret-timeout-detail"), "ResponseTimeoutError"),
+    ],
+)
+def test_historical_day_facts_isolates_money_flow_transport_errors_and_logs_sanitized_warning(
+    caplog: pytest.LogCaptureFixture,
+    failing_method: str,
+    exc: BaseException,
+    expected_error_code: str,
+) -> None:
+    target_day = date(2026, 11, 10)
+    client = _silent_client()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else [Row(exchange="sh", code="688001", name="华兴源创", category="a_share", multiple=100, decimal=2)]
+        if market == "sh"
+        else []
+    )
+    client.helpers.daily_price_limits.return_value = Row(
+        codes=("sh688001",),
+        rows=(
+            Row(
+                full_code="sh688001",
+                trade_date=target_day,
+                name="华兴源创",
+                limit_up_price=24.0,
+                limit_down_price=16.0,
+                limit_status="normal",
+            ),
+        ),
+    )
+    client.trades.opening_match_history.return_value = Row(
+        time_minutes=565,
+        trade_datetime=datetime(2026, 11, 10, 9, 25, tzinfo=BEIJING),
+        price_acc_raw=2010,
+        volume=50,
+        status_raw=2,
+        event_kind="opening_match",
+    )
+    getattr(client.money_flow, failing_method).side_effect = exc
+
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        with caplog.at_level("WARNING", logger="tradedag"):
+            out = _facts(cap.historical_day_facts((STAR,), target_day, END), STAR)
+        assert out.upper_limit == Decimal("24.00")
+        assert out.lower_limit == Decimal("16.00")
+        assert out.opening_auction_price == Decimal("20.10")
+        assert out.opening_auction_shares == 5000
+        assert out.daily_main_net_inflow is None
+        captured = [ast.literal_eval(rec.getMessage()) for rec in caplog.records if rec.name == "tradedag"]
+        assert all(entry["event"] != "eltdx.transport_failed" for entry in captured)
+        warnings = [entry for entry in captured if entry["event"] == "eltdx.money_flow_failed"]
+        assert len(warnings) == 1
+        assert warnings[0]["level"] == "WARNING"
+        assert warnings[0]["plugin_id"] == "eltdx"
+        assert warnings[0]["operation"] == f"money_flow.{failing_method}"
+        assert warnings[0]["error_code"] == expected_error_code
+        assert "secret-" not in caplog.text
+    finally:
+        plugin.close()
+
+
+def test_historical_day_facts_money_flow_failure_still_respects_stop_signal() -> None:
+    target_day = date(2026, 11, 10)
+    client = _silent_client()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else [Row(exchange="sh", code="688001", name="华兴源创", category="a_share", multiple=100, decimal=2)]
+        if market == "sh"
+        else []
+    )
+    stop = Event()
+
+    def drop_and_stop(code: str, *, days: int = 60) -> Row:
+        stop.set()
+        raise RemoteDisconnected("disconnected during stop")
+
+    client.money_flow.history.side_effect = drop_and_stop
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        with pytest.raises(Rejected) as rejected:
+            cap.historical_day_facts((STAR,), target_day, END, stop=stop)
+        assert rejected.value.problem.code == "timeout"
+    finally:
+        plugin.close()
+
+
+def test_historical_day_facts_caches_share_changes_and_finance_shares_per_live_day() -> None:
+    s_step = Security("SZ", "000001")
+    s_fin = Security("SH", "600519")
+    client = _silent_client()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else [Row(exchange="sh", code="600519", name="贵州茅台", category="a_share", multiple=100, decimal=2)]
+        if market == "sh"
+        else [Row(exchange="sz", code="000001", name="平安银行", category="a_share", multiple=100, decimal=2)]
+    )
+    client.corporate.capital_changes.side_effect = lambda code: (
+        Row(
+            exchange="sz",
+            code="000001",
+            market_id=0,
+            records=(
+                Row(
+                    exchange="sz",
+                    code="000001",
+                    market_id=0,
+                    date=date(2025, 1, 1),
+                    category_raw=2,
+                    c1_value=0.0,
+                    c2_value=0.0,
+                    c3_value=110_000_000.0,
+                    c4_value=120_000_000.0,
+                ),
+                Row(
+                    exchange="sz",
+                    code="000001",
+                    market_id=0,
+                    date=date(2025, 6, 1),
+                    category_raw=5,
+                    c1_value=0.0,
+                    c2_value=0.0,
+                    c3_value=140_000_000.0,
+                    c4_value=150_000_000.0,
+                ),
+            ),
+        )
+        if code == "sz000001"
+        else Row(exchange="sh", code="600519", market_id=1, records=())
+    )
+    client.corporate.finance_batch.return_value = Row(
+        records=(
+            Row(
+                exchange="sh",
+                code="600519",
+                market_id=1,
+                total_shares=1_256_197_800.0,
+                circulating_shares=1_256_197_800.0,
+                ipo_date=date(2025, 2, 1),
+            ),
+        )
+    )
+    clock = Clock()
+    plugin, cap = open_capability(clock, client)
+    try:
+        day1 = cap.historical_day_facts((s_step, s_fin), date(2025, 1, 15), clock.now() + timedelta(minutes=1))
+        assert _facts(day1, s_step).total_shares == Decimal("120000000.0")
+        assert _facts(day1, s_fin).total_shares is None
+
+        day2 = cap.historical_day_facts((s_step, s_fin), date(2025, 6, 15), clock.now() + timedelta(minutes=1))
+        assert _facts(day2, s_step).total_shares == Decimal("150000000.0")
+        assert _facts(day2, s_step).circulating_shares == Decimal("140000000.0")
+        assert _facts(day2, s_fin).total_shares == Decimal("1256197800.0")
+        assert _facts(day2, s_fin).circulating_shares == Decimal("1256197800.0")
+        assert client.corporate.capital_changes.call_count == 2
+        assert client.corporate.finance_batch.call_count == 1
+
+        clock.at += timedelta(days=1)
+        cap.historical_day_facts((s_step, s_fin), date(2025, 6, 16), clock.now() + timedelta(minutes=1))
+        assert client.corporate.capital_changes.call_count == 4
+        assert client.corporate.finance_batch.call_count == 2
+    finally:
+        plugin.close()
+
+
+def test_historical_entity_cache_enforces_lru_bound() -> None:
+    import importlib
+
+    plugin_cls = load_plugin(PLUGIN_DIR).plugin_class
+    historical = importlib.import_module(f"{plugin_cls.__module__.rsplit('.', 1)[0]}.historical")
+    cache = historical.HistoricalEntityCache(max_entries=2)
+    live_day = date(2026, 11, 20)
+    s1, s2, s3 = Security("SZ", "000001"), Security("SZ", "000002"), Security("SH", "600000")
+    cache.put_share_changes(live_day, s1, ())
+    cache.put_share_changes(live_day, s2, ())
+    assert cache.get_share_changes(live_day, s1) == ()
+    cache.put_share_changes(live_day, s3, ())
+    assert cache.get_share_changes(live_day, s2) is None
+    assert cache.get_share_changes(live_day, s1) == ()
+    assert cache.get_share_changes(live_day, s3) == ()
+
+
 def test_historical_day_facts_isolates_finance_fallback_soft_error_and_propagates_transport() -> None:
     s_bad = Security("SH", "688001")
     s_ok = Security("SH", "600519")
+    s_uncached = Security("SH", "600036")
     target_day = date(2025, 3, 10)
     client = _silent_client()
     client.codes.list.side_effect = lambda market, start=0, limit=1600: (
@@ -844,6 +1074,7 @@ def test_historical_day_facts_isolates_finance_fallback_soft_error_and_propagate
         else [
             Row(exchange="sh", code="688001", name="华兴源创", category="a_share", multiple=100, decimal=2),
             Row(exchange="sh", code="600519", name="贵州茅台", category="a_share", multiple=100, decimal=2),
+            Row(exchange="sh", code="600036", name="招商银行", category="a_share", multiple=100, decimal=2),
         ]
         if market == "sh"
         else []
@@ -879,7 +1110,7 @@ def test_historical_day_facts_isolates_finance_fallback_soft_error_and_propagate
 
         client.corporate.finance_batch.side_effect = TransportError("finance transport failed")
         with pytest.raises(Rejected) as rejected:
-            cap.historical_day_facts((s_ok,), target_day, END)
+            cap.historical_day_facts((s_uncached,), target_day, END)
         assert rejected.value.problem.code == "read_failed"
     finally:
         plugin.close()

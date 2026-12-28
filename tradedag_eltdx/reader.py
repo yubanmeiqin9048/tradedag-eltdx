@@ -58,6 +58,7 @@ from .historical import (
     DirectoryInvalid as _DirectoryInvalid,
 )
 from .historical import (
+    HistoricalEntityCache,
     Prices,
     has_preceding_morning_close,
     read_capital_changes,
@@ -403,6 +404,7 @@ class EltdxMarketCapability(MarketCapability):
         self._belong_board_reader = belong_board_reader
         self._directory: OrderedDict[tuple[str, date], dict[str, list[Any]]] = OrderedDict()
         self._special_limits_cache: OrderedDict[date, dict[Security, Prices]] = OrderedDict()
+        self._historical_entity_cache = HistoricalEntityCache()
 
     def _stamp(self, source_time: datetime | None = None) -> Stamp:
         return make_stamp(self.clock, source_time, source=self._source)
@@ -1537,6 +1539,7 @@ class EltdxMarketCapability(MarketCapability):
                 budget=budget,
                 transport_errors=self._errors.transport_errors,
                 soft_errors=self._historical_soft_errors,
+                entity_cache=self._historical_entity_cache,
             ),
             stop=stop,
         )
