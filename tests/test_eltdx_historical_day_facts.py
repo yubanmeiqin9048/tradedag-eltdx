@@ -423,7 +423,9 @@ def test_historical_day_facts_decodes_opening_auction_and_unmatched_filtering_af
 
     client.codes.list.side_effect = list_codes
 
-    def opening_match(code: str, day: date) -> Row | None:
+    def opening_match(code: str | list[str], day: date) -> object:
+        if isinstance(code, list):
+            return {item: opening_match(item, day) for item in code}
         events.append(f"open:{code}:{day.isoformat()}")
         if code == "sz000001":
             return Row(
@@ -593,7 +595,10 @@ def test_historical_day_facts_reads_closed_day_money_flow_from_daily_or_60d_hist
         ]
     )
 
-    def daily_flow(code: str) -> Row:
+    def daily_flow(code: str | list[str]) -> object:
+        if isinstance(code, list):
+            blocks = tuple(b for item in code if (b := daily_flow(item)) is not None)
+            return Row(blocks=blocks)
         if code == "sz000001":
             return Row(
                 exchange="sz",
@@ -624,7 +629,9 @@ def test_historical_day_facts_reads_closed_day_money_flow_from_daily_or_60d_hist
 
     history_calls: list[tuple[str, int]] = []
 
-    def history_flow(code: str, *, days: int = 60) -> Row:
+    def history_flow(code: str | list[str], *, days: int = 60) -> object:
+        if isinstance(code, list):
+            return {item: history_flow(item, days=days) for item in code}
         history_calls.append((code, days))
         if code == "sh600519":
             return Row(
@@ -733,7 +740,9 @@ def test_historical_day_facts_isolates_per_security_per_subfeature_soft_failures
             ),
         )
 
-    def opening_match(code: str, day: date) -> Row:
+    def opening_match(code: str | list[str], day: date) -> object:
+        if isinstance(code, list):
+            return {item: opening_match(item, day) for item in code}
         if code == "sh688001":
             raise EltdxError("opening match decode failed")
         return Row(
@@ -750,10 +759,12 @@ def test_historical_day_facts_isolates_per_security_per_subfeature_soft_failures
             raise EltdxError("auction series decode failed")
         return _auction_series(STAR, (_auction_point(33900, -80),), trading_date=date)
 
-    def daily_flow(code: str) -> Row:
+    def daily_flow(code: str | list[str]) -> object:
         raise EltdxError(f"daily flow soft miss for {code}")
 
-    def history_flow(code: str, *, days: int = 60) -> Row:
+    def history_flow(code: str | list[str], *, days: int = 60) -> object:
+        if isinstance(code, list):
+            return {item: history_flow(item, days=days) for item in code}
         if code == "sz300001":
             raise EltdxError("history flow soft miss")
         return Row(

@@ -1,8 +1,9 @@
+import importlib
 from datetime import date, timedelta
 from decimal import Decimal
 from threading import Event, Thread, get_ident
 from types import SimpleNamespace as Row
-from unittest.mock import DEFAULT, Mock
+from unittest.mock import DEFAULT
 
 import pytest
 from eltdx.models import QuoteLevel, TradePage, TradeTick
@@ -633,73 +634,60 @@ def test_stop_signal_batch_vs_common_failure_and_no_calendar_methods() -> None:
         plugin.close()
 
 
-def test_budget_socket_reuses_connection_and_reconnects_only_on_transport_error() -> None:
+def test_native_client_uses_upstream_native_transport_with_configured_hosts() -> None:
     transport = load_transport_module()
-    resolved: list[tuple[str, ...]] = []
-    created: list[Mock] = []
+    eltdx_transport = importlib.import_module("eltdx.transport")
 
-    def fake_resolve(hosts: tuple[str, ...]) -> list[Row]:
-        resolved.append(tuple(hosts))
-        return [Row(address="127.0.0.1", port=7709)]
-
-    def fake_transport(*, hosts: list[str], timeout: float, heartbeat_interval: object) -> Mock:
-        assert hosts == ["127.0.0.1:7709"] and timeout == 4.0 and heartbeat_interval is None
-        sock = Mock()
-        sock.execute.return_value = "ok"
-        created.append(sock)
-        return sock
-
-    socket = transport.BudgetSocket(
-        "127.0.0.1:7709",
-        resolve_hosts=fake_resolve,
-        socket_factory=fake_transport,
-        transport_errors=(OSError,),
-    )
-    assert socket.execute(1) == "ok"
-    assert socket.execute(2) == "ok"
-    assert len(resolved) == 1 and len(created) == 1
-    created[0].close.assert_not_called()
-
-    created[0].execute.side_effect = OSError("broken pipe")
-    with pytest.raises(OSError):
-        socket.execute(3)
-    created[0].close.assert_called_once()
-    assert socket.execute(4) == "ok"
-    assert len(resolved) == 2 and len(created) == 2
-
-    created[1].last_heartbeat = None
-    created[1].last_handshake = Row(server_date_1=START.date(), server_date_2=None)
-    assert socket.server_date == START.date()
-    created[1].last_heartbeat = Row(server_date=START.date() + timedelta(days=1))
-    assert socket.server_date == START.date() + timedelta(days=1)
+    for server, expected_hosts in (
+        ("127.0.0.1:7709", ("127.0.0.1:7709",)),
+        ("", None),
+    ):
+        client = transport.native_client(server)
+        try:
+            assert type(client.transport) is eltdx_transport.PooledSocketTransport
+            assert client.quotes._native_services is True
+            if expected_hosts is not None:
+                assert client.transport.hosts == expected_hosts
+        finally:
+            client.close()
 
 
-def test_budget_socket_aborts_before_transport_when_dns_exhausts_budget() -> None:
+def test_budget_without_seconds_follows_caller_deadline_without_default_cap() -> None:
     transport = load_transport_module()
     clock = Clock()
-    created: list[Mock] = []
+    budget = transport.Budget(clock, clock.now() + timedelta(seconds=120))
+    assert budget.remaining() == pytest.approx(120.0)
+    clock.at += timedelta(seconds=119)
+    assert budget.remaining() == pytest.approx(1.0)
+    clock.at += timedelta(seconds=2)
+    with pytest.raises(Rejected) as caught:
+        budget.remaining()
+    assert caught.value.problem.code == "timeout"
 
-    def slow_resolve(hosts: tuple[str, ...]) -> list[Row]:
+
+def test_request_slot_aborts_next_operation_once_budget_is_exhausted() -> None:
+    transport = load_transport_module()
+    clock = Clock()
+
+    def slow_step() -> str:
         clock.at += timedelta(seconds=2)
-        return [Row(address="127.0.0.1", port=7709)]
+        return "done"
 
-    def fake_transport(*, hosts: list[str], timeout: float, heartbeat_interval: object) -> Mock:
-        sock = Mock()
-        created.append(sock)
-        return sock
+    calls: list[int] = []
+
+    def next_step() -> str:
+        calls.append(1)
+        return "next"
 
     slot = transport.RequestSlot(clock)
-    socket = transport.BudgetSocket(
-        "127.0.0.1:7709",
-        resolve_hosts=slow_resolve,
-        socket_factory=fake_transport,
-        transport_errors=(OSError,),
-    )
     try:
         with pytest.raises(Rejected) as caught:
-            slot.run(START + timedelta(seconds=1), lambda budget: budget.read(lambda: socket.execute(1)))
+            slot.run(
+                START + timedelta(seconds=1),
+                lambda budget: (slow_step(), budget.read(next_step)),
+            )
         assert caught.value.problem.code == "timeout"
-        assert created == []
+        assert calls == []
     finally:
         slot.drain()
 

@@ -1046,55 +1046,56 @@ def _apply_finance_share_record(
     )
 
 
-def _read_historical_opening_match(
+def _read_historical_opening_matches_chunk(
     client: Any,
-    security: Security,
+    chunk: tuple[Security, ...],
     trading_date: date,
-    now_bj: datetime,
     budget: Budget,
-    *,
-    transport_errors: tuple[type[BaseException], ...],
-    soft_errors: tuple[type[BaseException], ...],
+) -> dict[Security, Any]:
+    codes = [symbol(sec) for sec in chunk]
+    if len(chunk) == 1:
+        return {chunk[0]: budget.read(lambda code=codes[0]: client.trades.opening_match_history(code, trading_date))}
+    batch = budget.read(lambda codes=codes: client.trades.opening_match_history(codes, trading_date))
+    result: dict[Security, Any] = {}
+    for sec, code in zip(chunk, codes, strict=True):
+        result[sec] = batch.get(code) if isinstance(batch, dict) else None
+    return result
+
+
+def _parse_historical_opening_match(
+    security: Security,
+    tick: Any,
+    trading_date: date,
 ) -> tuple[Decimal | None, int | None]:
-    if datetime.combine(trading_date, time(9, 25), BEIJING) > now_bj:
+    if tick is None:
         return None, None
-    code = symbol(security)
-    try:
-        tick = budget.read(lambda code=code: client.trades.opening_match_history(code, trading_date))
-        if tick is None:
-            return None, None
-        if hasattr(tick, "exchange") and hasattr(tick, "code"):
-            check_identity(tick, security)
-        if getattr(tick, "event_kind", None) == "auction_snapshot":
-            return None, None
-        if getattr(tick, "status_raw", None) == _AUCTION_SNAPSHOT_STATUS:
-            return None, None
-        if getattr(tick, "time_minutes", None) != _OPENING_MATCH_MINUTE:
-            return None, None
-        trade_dt = getattr(tick, "trade_datetime", None)
-        tick_day = parse_date_value(getattr(tick, "trading_date", None))
-        if trade_dt is not None:
-            if not isinstance(trade_dt, datetime):
-                return None, None
-            local = trade_dt.astimezone(BEIJING) if trade_dt.tzinfo is not None else trade_dt
-            if local.date() != trading_date or local.hour * 60 + local.minute != _OPENING_MATCH_MINUTE:
-                return None, None
-        elif tick_day is not None:
-            if tick_day != trading_date:
-                return None, None
-        else:
-            return None, None
-        price = auction_price(security, tick)
-        volume = getattr(tick, "volume", None)
-        shares = volume * 100 if type(volume) is int and volume >= 0 else None
-        if price is None or shares is None:
-            return None, None
-        return price, shares
-    except (Rejected, *transport_errors):
-        raise
-    except soft_errors:
-        budget.remaining()
+    if hasattr(tick, "exchange") and hasattr(tick, "code"):
+        check_identity(tick, security)
+    if getattr(tick, "event_kind", None) == "auction_snapshot":
         return None, None
+    if getattr(tick, "status_raw", None) == _AUCTION_SNAPSHOT_STATUS:
+        return None, None
+    if getattr(tick, "time_minutes", None) != _OPENING_MATCH_MINUTE:
+        return None, None
+    trade_dt = getattr(tick, "trade_datetime", None)
+    tick_day = parse_date_value(getattr(tick, "trading_date", None))
+    if trade_dt is not None:
+        if not isinstance(trade_dt, datetime):
+            return None, None
+        local = trade_dt.astimezone(BEIJING) if trade_dt.tzinfo is not None else trade_dt
+        if local.date() != trading_date or local.hour * 60 + local.minute != _OPENING_MATCH_MINUTE:
+            return None, None
+    elif tick_day is not None:
+        if tick_day != trading_date:
+            return None, None
+    else:
+        return None, None
+    price = auction_price(security, tick)
+    volume = getattr(tick, "volume", None)
+    shares = volume * 100 if type(volume) is int and volume >= 0 else None
+    if price is None or shares is None:
+        return None, None
+    return price, shares
 
 
 def _read_historical_opening_unmatched(
@@ -1148,65 +1149,105 @@ def _log_money_flow_failure(operation: str, exc: BaseException) -> None:
     )
 
 
-def _read_historical_money_flow(
+def _fetch_money_flow_daily_chunk(
     client: Any,
-    security: Security,
-    trading_date: date,
-    now_bj: datetime,
+    chunk: tuple[Security, ...],
     budget: Budget,
-    *,
+) -> dict[Security, Any]:
+    codes = [symbol(sec) for sec in chunk]
+    budget.remaining()
+    if len(chunk) == 1:
+        return {chunk[0]: client.money_flow.daily(codes[0])}
+    batch = client.money_flow.daily(codes)
+    budget.remaining()
+    by_full_code: dict[str, Any] = {}
+    for block in getattr(batch, "blocks", ()) or ():
+        full = getattr(block, "full_code", None)
+        if isinstance(full, str):
+            by_full_code[full.strip().lower()] = block
+    return {sec: by_full_code.get(symbol(sec)) for sec in chunk}
+
+
+def _fetch_money_flow_history_chunk(
+    client: Any,
+    chunk: tuple[Security, ...],
+    budget: Budget,
+) -> dict[Security, Any]:
+    codes = [symbol(sec) for sec in chunk]
+    budget.remaining()
+    if len(chunk) == 1:
+        return {chunk[0]: client.money_flow.history(codes[0], days=_MONEY_FLOW_HISTORY_DAYS)}
+    batch = client.money_flow.history(codes, days=_MONEY_FLOW_HISTORY_DAYS)
+    budget.remaining()
+    result: dict[Security, Any] = {}
+    for sec, code in zip(chunk, codes, strict=True):
+        result[sec] = batch.get(code) if isinstance(batch, dict) else None
+    return result
+
+
+def _collect_money_flow_isolated[T](
+    targets: tuple[Security, ...],
+    operation: str,
+    fetch: Callable[[tuple[Security, ...]], dict[Security, T]],
+    budget: Budget,
     transport_errors: tuple[type[BaseException], ...],
     soft_errors: tuple[type[BaseException], ...],
-) -> Decimal | None:
-    if not is_ordinary_stock(security) or datetime.combine(trading_date, time(15), BEIJING) > now_bj:
-        return None
-    age_days = (now_bj.date() - trading_date).days
-    if age_days > _MONEY_FLOW_HISTORY_MAX_AGE_DAYS:
+) -> dict[Security, T]:
+    errors = (Rejected, *transport_errors, *soft_errors)
+    collected: dict[Security, T] = {}
+    for offset in range(0, len(targets), _BATCH_CHUNK_SIZE):
+        chunk = targets[offset : offset + _BATCH_CHUNK_SIZE]
+        try:
+            collected.update(fetch(chunk))
+            budget.remaining()
+            continue
+        except errors as exc:
+            budget.remaining()
+            if len(chunk) == 1:
+                _log_money_flow_failure(operation, exc)
+                continue
+        for sec in chunk:
+            try:
+                collected.update(fetch((sec,)))
+                budget.remaining()
+            except errors as exc:
+                budget.remaining()
+                _log_money_flow_failure(operation, exc)
+    return collected
+
+
+def _money_flow_from_daily(security: Security, trading_date: date, flow: Any) -> Decimal | None:
+    if flow is None:
         return None
     code = symbol(security)
-    accepted_codes = {code, security.code}
-    if age_days <= _MONEY_FLOW_DAILY_MAX_AGE_DAYS:
-        budget.remaining()
-        try:
-            flow = client.money_flow.daily(code)
-            if flow is not None:
-                full = getattr(flow, "full_code", None)
-                if isinstance(full, str):
-                    if full.lower() != code:
-                        raise ValueError("资金流证券身份不匹配。")
-                else:
-                    check_identity(flow, security)
-                for row in getattr(flow, "records", ()):
-                    if parse_date_value(getattr(row, "date", None)) == trading_date:
-                        val = parse_finite_decimal(getattr(row, "main_net", None))
-                        if val is not None:
-                            return val
-                        break
-        except (Rejected, *transport_errors, *soft_errors) as exc:
-            budget.remaining()
-            _log_money_flow_failure("money_flow.daily", exc)
+    full = getattr(flow, "full_code", None)
+    if isinstance(full, str):
+        if full.lower() != code:
+            raise ValueError("资金流证券身份不匹配。")
+    else:
+        check_identity(flow, security)
+    for row in getattr(flow, "records", ()):
+        if parse_date_value(getattr(row, "date", None)) == trading_date:
+            return parse_finite_decimal(getattr(row, "main_net", None))
+    return None
 
-    budget.remaining()
-    try:
-        series = client.money_flow.history(code, days=_MONEY_FLOW_HISTORY_DAYS)
-        if series is None:
-            return None
-        series_code = getattr(series, "code", None)
-        if isinstance(series_code, str) and series_code.strip().lower() not in accepted_codes:
-            return None
-        for row in getattr(series, "rows", ()):
-            if not isinstance(row, dict):
-                continue
-            row_code = row.get(_MONEY_FLOW_CODE_KEY)
-            if isinstance(row_code, str) and row_code.strip() and row_code.strip().lower() not in accepted_codes:
-                continue
-            if parse_date_value(row.get(_MONEY_FLOW_DATE_KEY)) == trading_date:
-                return parse_finite_decimal(row.get(_MONEY_FLOW_MAIN_NET_KEY))
+
+def _money_flow_from_history(security: Security, trading_date: date, series: Any) -> Decimal | None:
+    if series is None:
         return None
-    except (Rejected, *transport_errors, *soft_errors) as exc:
-        budget.remaining()
-        _log_money_flow_failure("money_flow.history", exc)
+    accepted_codes = {symbol(security), security.code}
+    series_code = getattr(series, "code", None)
+    if isinstance(series_code, str) and series_code.strip().lower() not in accepted_codes:
         return None
+    for row in getattr(series, "rows", ()):
+        if not isinstance(row, dict):
+            continue
+        row_code = row.get(_MONEY_FLOW_CODE_KEY)
+        if isinstance(row_code, str) and row_code.strip() and row_code.strip().lower() not in accepted_codes:
+            continue
+        if parse_date_value(row.get(_MONEY_FLOW_DATE_KEY)) == trading_date:
+            return parse_finite_decimal(row.get(_MONEY_FLOW_MAIN_NET_KEY))
+    return None
 
 
 def read_historical_day_facts(
@@ -1285,42 +1326,98 @@ def read_historical_day_facts(
                 entity_cache.put_finance_shares(day, sec, record)
             _apply_finance_share_record(shares_map, sec, trading_date, record)
 
+    opening_after_cutoff = datetime.combine(trading_date, time(9, 25), BEIJING) > now_bj
+    auction_targets = tuple(sec for sec in valid_securities if not is_index_security(sec) and not opening_after_cutoff)
+    opening_matches = (
+        _read_chunked_with_soft_fallback(
+            auction_targets,
+            lambda chunk: _read_historical_opening_matches_chunk(client, chunk, trading_date, budget),
+            budget=budget,
+            transport_errors=transport_errors,
+            soft_errors=soft_errors,
+        )
+        if auction_targets
+        else {}
+    )
+
+    closed_money_flow_after_cutoff = datetime.combine(trading_date, time(15), BEIJING) > now_bj
+    flow_age_days = (day - trading_date).days
+    flow_targets: tuple[Security, ...] = ()
+    daily_flow_targets: tuple[Security, ...] = ()
+    if not closed_money_flow_after_cutoff and flow_age_days <= _MONEY_FLOW_HISTORY_MAX_AGE_DAYS:
+        flow_targets = tuple(sec for sec in valid_securities if is_ordinary_stock(sec))
+        if flow_age_days <= _MONEY_FLOW_DAILY_MAX_AGE_DAYS:
+            daily_flow_targets = flow_targets
+
+    daily_flows = _collect_money_flow_isolated(
+        daily_flow_targets,
+        "money_flow.daily",
+        lambda chunk: _fetch_money_flow_daily_chunk(client, chunk, budget),
+        budget,
+        transport_errors,
+        soft_errors,
+    )
+    resolved_flows: dict[Security, Decimal | None] = {}
+    history_need_list: list[Security] = []
+    for security in flow_targets:
+        value: Decimal | None = None
+        try:
+            value = _money_flow_from_daily(security, trading_date, daily_flows.get(security))
+        except (Rejected, *transport_errors):
+            raise
+        except soft_errors as exc:
+            budget.remaining()
+            _log_money_flow_failure("money_flow.daily", exc)
+        if value is not None:
+            resolved_flows[security] = value
+        else:
+            history_need_list.append(security)
+
+    history_flows = _collect_money_flow_isolated(
+        tuple(history_need_list),
+        "money_flow.history",
+        lambda chunk: _fetch_money_flow_history_chunk(client, chunk, budget),
+        budget,
+        transport_errors,
+        soft_errors,
+    )
+
     for security in valid_securities:
         upper, lower = limits_map.get(security, (None, None))
         total_shares, circulating_shares = shares_map.get(security, (None, None))
-        if is_index_security(security):
-            opening_price: Decimal | None = None
-            opening_shares: int | None = None
-            opening_unmatched: int | None = None
-            daily_flow: Decimal | None = None
-        else:
-            opening_price, opening_shares = _read_historical_opening_match(
-                client,
-                security,
-                trading_date,
-                now_bj,
-                budget,
-                transport_errors=transport_errors,
-                soft_errors=soft_errors,
-            )
-            opening_unmatched = _read_historical_opening_unmatched(
-                client,
-                security,
-                trading_date,
-                now_bj,
-                budget,
-                transport_errors=transport_errors,
-                soft_errors=soft_errors,
-            )
-            daily_flow = _read_historical_money_flow(
-                client,
-                security,
-                trading_date,
-                now_bj,
-                budget,
-                transport_errors=transport_errors,
-                soft_errors=soft_errors,
-            )
+        opening_price: Decimal | None = None
+        opening_shares: int | None = None
+        opening_unmatched: int | None = None
+        daily_flow: Decimal | None = None
+        if not is_index_security(security):
+            try:
+                opening_price, opening_shares = _parse_historical_opening_match(
+                    security, opening_matches.get(security), trading_date
+                )
+            except (Rejected, *transport_errors):
+                raise
+            except soft_errors:
+                budget.remaining()
+            if not opening_after_cutoff:
+                opening_unmatched = _read_historical_opening_unmatched(
+                    client,
+                    security,
+                    trading_date,
+                    now_bj,
+                    budget,
+                    transport_errors=transport_errors,
+                    soft_errors=soft_errors,
+                )
+            if security in resolved_flows:
+                daily_flow = resolved_flows[security]
+            elif security in history_flows:
+                try:
+                    daily_flow = _money_flow_from_history(security, trading_date, history_flows[security])
+                except (Rejected, *transport_errors):
+                    raise
+                except soft_errors as exc:
+                    budget.remaining()
+                    _log_money_flow_failure("money_flow.history", exc)
         result[security] = HistoricalDayFacts(
             security,
             trading_date,

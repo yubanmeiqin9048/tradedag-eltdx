@@ -1,9 +1,8 @@
 import importlib
 from collections.abc import Callable
 from concurrent.futures import Future
-from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import datetime
 from queue import Queue
 from threading import Lock, Thread
 from typing import Any
@@ -12,6 +11,7 @@ from tradedag_sdk import Clock, Problem, Rejected, logger
 from tradedag_sdk.market import StopSignal
 
 _REQUEST_TIMEOUT = 4.0
+_POOL_SIZE = 4
 
 
 @dataclass(frozen=True)
@@ -62,13 +62,16 @@ class Budget:
         self,
         clock: Clock,
         deadline: datetime,
-        seconds: float,
+        seconds: float | None = None,
         *,
         stop: StopSignal | None = None,
         errors: EltdxErrorTypes | None = None,
     ) -> None:
         self.clock = clock
-        self._end = clock.monotonic() + min(seconds, (deadline - clock.now()).total_seconds())
+        left = (deadline - clock.now()).total_seconds()
+        if seconds is not None:
+            left = min(left, seconds)
+        self._end = clock.monotonic() + left
         self._stop = stop
         self._errors = errors or EltdxErrorTypes()
 
@@ -107,148 +110,35 @@ class Budget:
         raise AssertionError
 
 
-_active_budget: ContextVar[Budget | None] = ContextVar("eltdx_request_budget", default=None)
-
-
-class BudgetSocket:
-    """
-    复用固定超时的原生 TCP 连接；仅在未建连或传输异常时重连，不在剩余预算缩短时主动拆链重做 DNS。
-    """
-
-    def __init__(
-        self,
-        server: str,
-        *,
-        default_hosts: tuple[str, ...] | None = None,
-        resolve_hosts: Callable[[tuple[str, ...]], Any] | None = None,
-        socket_factory: Callable[..., Any] | None = None,
-        transport_errors: tuple[type[BaseException], ...] | None = None,
-    ) -> None:
-        self._server = server
-        self._default_hosts = default_hosts
-        self._resolve_hosts = resolve_hosts
-        self._socket_factory = socket_factory
-        self._transport_errors = transport_errors
-        self._socket: Any = None
-
-    def _ensure_bindings(
-        self,
-    ) -> tuple[tuple[str, ...], Callable[[tuple[str, ...]], Any], Callable[..., Any], tuple[type[BaseException], ...]]:
-        need_default_hosts = not self._server and self._default_hosts is None
-        hosts_mod: Any = None
-        if need_default_hosts or self._resolve_hosts is None:
-            hosts_mod = importlib.import_module("eltdx.hosts")
-        if need_default_hosts:
-            self._default_hosts = tuple(hosts_mod.DEFAULT_HOSTS)
-        if self._resolve_hosts is None:
-            self._resolve_hosts = hosts_mod.resolve_hosts
-        if self._socket_factory is None:
-            self._socket_factory = importlib.import_module("eltdx.transport").SocketTransport
-        if self._transport_errors is None:
-            self._transport_errors = load_eltdx_errors(required=False).transport_errors
-        hosts = (self._server,) if self._server else (self._default_hosts or ())
-        return hosts, self._resolve_hosts, self._socket_factory, self._transport_errors
-
-    def _for_request(self) -> Any:
-        if self._socket is not None:
-            return self._socket
-        hosts, resolver, factory, _ = self._ensure_bindings()
-        endpoints = resolver(hosts)
-        if (budget := _active_budget.get()) is not None:
-            budget.remaining()
-        addresses = [f"[{e.address}]:{e.port}" if ":" in e.address else f"{e.address}:{e.port}" for e in endpoints]
-        if not addresses:
-            raise ValueError("未解析到行情地址。")
-        self._socket = factory(hosts=addresses, timeout=_REQUEST_TIMEOUT, heartbeat_interval=None)
-        return self._socket
-
-    def execute(self, command: int, payload: dict[str, Any] | None = None) -> Any:
-        """
-        执行二进制协议命令；传输异常时关闭当前连接并向上抛出以触发重试。
-        """
-        _, _, _, transport_errors = self._ensure_bindings()
-        socket = self._for_request()
-        try:
-            return socket.execute(command, payload)
-        except transport_errors:
-            self.close()
-            raise
-
-    def connect(self) -> None:
-        """
-        主动建立底层 TCP 连接；传输异常时清理连接引用。
-        """
-        _, _, _, transport_errors = self._ensure_bindings()
-        try:
-            self._for_request().connect()
-        except transport_errors:
-            self.close()
-            raise
-
-    def close(self) -> None:
-        """
-        关闭并释放已建立的底层连接；未建连时为空操作。
-        """
-        if self._socket is not None:
-            self._socket.close()
-            self._socket = None
-
-    def request(self, command: str) -> str:
-        """
-        执行文本协议请求；传输异常时关闭连接并向上抛出。
-        """
-        _, _, _, transport_errors = self._ensure_bindings()
-        try:
-            return self._for_request().request(command)
-        except transport_errors:
-            self.close()
-            raise
-
-    def poll_push(self, timeout: float | None = 0.0, *, parse: bool = False) -> Any:
-        """
-        调用底层接口轮询推送。未连接时返回 None。
-        """
-        return self._socket.poll_push(timeout, parse=parse) if self._socket is not None else None
-
-    @property
-    def server_date(self) -> date | None:
-        """
-        返回当前复用连接最近一次心跳或握手确认的服务器交易日期，未建连或未知时返回 None。
-        """
-        if self._socket is None:
-            return None
-        heartbeat = getattr(self._socket, "last_heartbeat", None)
-        hb_date = getattr(heartbeat, "server_date", None)
-        if type(hb_date) is date:
-            return hb_date
-        handshake = getattr(self._socket, "last_handshake", None)
-        for field in ("server_date_1", "server_date_2"):
-            hs_date = getattr(handshake, field, None)
-            if type(hs_date) is date:
-                return hs_date
-        return None
-
-
 def native_client(server: str) -> Any:
     """
-    惰性导入 `eltdx` 并创建复用长连接的同步客户端；不探测主机、不启动心跳。
+    惰性导入 `eltdx` 并创建基于上游原生连接池的同步客户端；不探测主机、不启动心跳，保持原生协议服务路径。
 
-    :param server: 可选 `主机:端口`；空字符串表示使用 SDK 默认主机列表。
+    :param server: 可选 `主机:端口`；空字符串表示使用上游默认主机列表。
     :return: 配置完成的 `eltdx.TdxClient` 实例。
     :raises ImportError: 运行环境未安装 `eltdx` 时抛出。
     """
     eltdx_mod = importlib.import_module("eltdx")
-    hosts_mod = importlib.import_module("eltdx.hosts")
     transport_mod = importlib.import_module("eltdx.transport")
-    errors = load_eltdx_errors(required=True)
-    socket = BudgetSocket(
-        server,
-        default_hosts=tuple(hosts_mod.DEFAULT_HOSTS),
-        resolve_hosts=hosts_mod.resolve_hosts,
-        socket_factory=transport_mod.SocketTransport,
-        transport_errors=errors.transport_errors,
+    hosts = [server] if server else None
+    pool = transport_mod.PooledSocketTransport(
+        hosts=hosts,
+        timeout=_REQUEST_TIMEOUT,
+        pool_size=_POOL_SIZE,
+        probe_hosts=False,
+        heartbeat_interval=None,
     )
-    return eltdx_mod.TdxClient(transport=socket, probe_hosts=False, heartbeat_interval=None)
+    try:
+        return eltdx_mod.TdxClient(
+            transport=pool,
+            timeout=_REQUEST_TIMEOUT,
+            pool_size=_POOL_SIZE,
+            probe_hosts=False,
+            heartbeat_interval=None,
+        )
+    except BaseException:
+        pool.close()
+        raise
 
 
 class RequestSlot:
@@ -266,7 +156,6 @@ class RequestSlot:
     def _loop(self) -> None:
         while (item := self._queue.get()) is not None:
             budget, operation, done = item
-            token = _active_budget.set(budget)
             try:
                 value = operation(budget)
                 done.set_result(value)
@@ -276,7 +165,6 @@ class RequestSlot:
                 logger.exception("eltdx.request_failed", plugin_id="eltdx")
                 _fail_masked(done)
             finally:
-                _active_budget.reset(token)
                 self._slot.release()
 
     def drain(self) -> None:
@@ -296,7 +184,7 @@ class RequestSlot:
         deadline: datetime,
         operation: Callable[[Budget], T],
         *,
-        seconds: float = 15,
+        seconds: float | None = None,
         stop: StopSignal | None = None,
     ) -> T:
         """
@@ -304,7 +192,7 @@ class RequestSlot:
 
         :param deadline: 本次调用的绝对截止时点。
         :param operation: 接收 `Budget` 并执行读取的闭包。
-        :param seconds: 单次原生读取上限秒数。
+        :param seconds: 可选单次读取上限秒数；不传时预算完全跟随调用方 `deadline`。
         :param stop: 可选协作停止信号。
         :return: 原生读取结果。
         :raises Rejected: 超时、停止或上游异常时抛出脱敏错误。
