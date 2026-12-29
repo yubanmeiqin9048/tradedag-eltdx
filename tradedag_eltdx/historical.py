@@ -47,6 +47,7 @@ RISK_WARNING_LIMIT_REFORM_DATE = date(2026, 7, 6)
 RISK_WARNING_NAME_PREFIXES = ("ST", "*ST")
 
 _BATCH_CHUNK_SIZE = 80
+_CAPITAL_CHANGE_BATCH_SIZE = 75
 _KLINE_PAGE_SIZE = 800
 _ONE_MINUTE_MAX_PAGES = 30
 _ONE_MINUTE_WINDOW_CALENDAR_DAYS = 90
@@ -130,6 +131,32 @@ class DirectoryInvalid(Exception):
 
 def indexed_records(records: Any) -> dict[Security, Any]:
     return {Security(raw.exchange.upper(), raw.code): raw for raw in records}
+
+
+def block_full_code(block: Any) -> str | None:
+    """
+    提取批量响应块的小写 `full_code`；缺少时由 `exchange` 与 `code` 组合，无效则返回 None。
+    """
+    full = getattr(block, "full_code", None)
+    if isinstance(full, str) and full.strip():
+        return full.strip().lower()
+    exchange = getattr(block, "exchange", None)
+    code = getattr(block, "code", None)
+    if isinstance(exchange, str) and isinstance(code, str) and exchange.strip() and code.strip():
+        return f"{exchange.strip().lower()}{code.strip().lower()}"
+    return None
+
+
+def index_batch_blocks(batch: Any) -> dict[str, Any]:
+    """
+    将包含 `blocks` 序列的上游批量响应按小写 `full_code`（或 `exchange`+`code`）建立索引。
+    """
+    by_full_code: dict[str, Any] = {}
+    for block in getattr(batch, "blocks", ()) or ():
+        key = block_full_code(block)
+        if key is not None:
+            by_full_code[key] = block
+    return by_full_code
 
 
 def quantize(value: Decimal, tick: Decimal) -> Decimal:
@@ -408,10 +435,12 @@ def _read_chunked_with_soft_fallback[T](
     budget: Budget,
     transport_errors: tuple[type[BaseException], ...],
     soft_errors: tuple[type[BaseException], ...],
+    chunk_size: int = _BATCH_CHUNK_SIZE,
 ) -> dict[Security, T]:
     collected: dict[Security, T] = {}
-    for offset in range(0, len(targets), _BATCH_CHUNK_SIZE):
-        chunk = targets[offset : offset + _BATCH_CHUNK_SIZE]
+    for offset in range(0, len(targets), chunk_size):
+        chunk = targets[offset : offset + chunk_size]
+        budget.remaining()
         try:
             collected.update(fetch_chunk(chunk))
         except (Rejected, *transport_errors):
@@ -652,21 +681,15 @@ def read_intraday_bars(
 
 
 def _batch_pages_map(raw: Any, securities: tuple[Security, ...]) -> dict[Security, Any]:
-    if isinstance(raw, dict):
-        mapped: dict[Security, Any] = {}
-        by_code = {f"{sec.market.lower()}{sec.code}": sec for sec in securities}
-        for key, value in raw.items():
-            sec = by_code.get(str(key).lower())
-            if sec is not None and value is not None:
-                mapped[sec] = value
-        return mapped
-    if raw is None:
+    if not isinstance(raw, dict):
         return {}
-    return {
-        Security(item.exchange.upper(), item.code): item
-        for item in raw
-        if isinstance(getattr(item, "exchange", None), str) and isinstance(getattr(item, "code", None), str)
-    }
+    mapped: dict[Security, Any] = {}
+    by_code = {f"{sec.market.lower()}{sec.code}": sec for sec in securities}
+    for key, value in raw.items():
+        sec = by_code.get(str(key).lower())
+        if sec is not None and value is not None:
+            mapped[sec] = value
+    return mapped
 
 
 def _fetch_intraday_chunk_pages(
@@ -679,12 +702,13 @@ def _fetch_intraday_chunk_pages(
     budget: Budget,
 ) -> dict[Security, Any]:
     codes = [f"{sec.market.lower()}{sec.code}" for sec in chunk]
+    target: str | list[str] = codes[0] if len(chunk) == 1 else codes
     if use_minutes:
-        raw = budget.read(lambda: client.minutes.history(codes, trading_date))
+        raw = budget.read(lambda: client.minutes.history(target, trading_date))
     else:
         raw = budget.read(
             lambda: client.bars.get(
-                codes,
+                target,
                 period="1m",
                 adjust="none",
                 start=offset,
@@ -693,53 +717,9 @@ def _fetch_intraday_chunk_pages(
                 bar_time="start",
             )
         )
+    if len(chunk) == 1:
+        return {chunk[0]: raw} if raw is not None else {}
     return _batch_pages_map(raw, chunk)
-
-
-def _fetch_intraday_pages_with_fallback(
-    client: Any,
-    targets: tuple[Security, ...],
-    *,
-    offset: int,
-    trading_date: date,
-    use_minutes: bool,
-    budget: Budget,
-    transport_errors: tuple[type[BaseException], ...],
-    soft_errors: tuple[type[BaseException], ...],
-) -> dict[Security, Any]:
-    pages: dict[Security, Any] = {}
-    for chunk_start in range(0, len(targets), _BATCH_CHUNK_SIZE):
-        chunk = targets[chunk_start : chunk_start + _BATCH_CHUNK_SIZE]
-        budget.remaining()
-        try:
-            pages.update(
-                _fetch_intraday_chunk_pages(
-                    client, chunk, offset=offset, trading_date=trading_date, use_minutes=use_minutes, budget=budget
-                )
-            )
-        except (Rejected, *transport_errors):
-            raise
-        except soft_errors:
-            budget.remaining()
-            if len(chunk) == 1:
-                continue
-            for sec in chunk:
-                try:
-                    pages.update(
-                        _fetch_intraday_chunk_pages(
-                            client,
-                            (sec,),
-                            offset=offset,
-                            trading_date=trading_date,
-                            use_minutes=use_minutes,
-                            budget=budget,
-                        )
-                    )
-                except (Rejected, *transport_errors):
-                    raise
-                except soft_errors:
-                    budget.remaining()
-    return pages
 
 
 def _read_intraday_1m_batches(
@@ -756,7 +736,6 @@ def _read_intraday_1m_batches(
     resolved: dict[Security, HistoricalIntraday] = {}
     failed: dict[Security, Problem] = {}
     accs: dict[Security, _OneMinuteAccumulator] = {}
-    missing_pages: dict[Security, int] = {}
     minutes_only: set[Security] = set()
     pending = list(securities)
     for _ in range(_ONE_MINUTE_MAX_PAGES):
@@ -769,12 +748,16 @@ def _read_intraday_1m_batches(
         pages: dict[Security, Any] = {}
         for offset, group in grouped.items():
             pages.update(
-                _fetch_intraday_pages_with_fallback(
-                    client,
+                _read_chunked_with_soft_fallback(
                     tuple(group),
-                    offset=offset,
-                    trading_date=trading_date,
-                    use_minutes=False,
+                    lambda chunk, offset=offset: _fetch_intraday_chunk_pages(
+                        client,
+                        chunk,
+                        offset=offset,
+                        trading_date=trading_date,
+                        use_minutes=False,
+                        budget=budget,
+                    ),
                     budget=budget,
                     transport_errors=transport_errors,
                     soft_errors=soft_errors,
@@ -790,11 +773,7 @@ def _read_intraday_1m_batches(
             try:
                 page = pages.get(sec)
                 if page is None:
-                    missing_pages[sec] = missing_pages.get(sec, 0) + 1
-                    if missing_pages[sec] >= 2:
-                        minutes_only.add(sec)
-                    else:
-                        next_pending.append(sec)
+                    minutes_only.add(sec)
                     continue
                 if not getattr(page, "bars", ()):
                     check_identity(page, sec)
@@ -816,9 +795,18 @@ def _read_intraday_1m_batches(
                     built = acc.build(sec, stamp_factory)
                     if built is not None:
                         resolved[sec] = built
-                        continue
+                    else:
+                        minutes_only.add(sec)
+                    continue
+                if acc.exhausted_window:
+                    minutes_only.add(sec)
+                    continue
                 next_pending.append(sec)
-            except (Rejected, *transport_errors):
+            except Rejected as exc:
+                if exc.problem.code not in ("read_failed", "missing_input", "history_short", "unsupported"):
+                    raise
+                failed[sec] = replace(exc.problem, subject=exc.problem.subject or sec)
+            except transport_errors:
                 raise
             except soft_errors:
                 failed[sec] = Problem("read_failed", "历史分时解析失败。", subject=sec)
@@ -839,41 +827,42 @@ def _read_intraday_minutes_batches(
 ) -> tuple[dict[Security, HistoricalIntraday], dict[Security, Problem]]:
     resolved: dict[Security, HistoricalIntraday] = {}
     failed: dict[Security, Problem] = {}
-    for chunk_start in range(0, len(securities), _BATCH_CHUNK_SIZE):
-        chunk = securities[chunk_start : chunk_start + _BATCH_CHUNK_SIZE]
-        budget.remaining()
-        pages = _fetch_intraday_pages_with_fallback(
+    pages = _read_chunked_with_soft_fallback(
+        securities,
+        lambda chunk: _fetch_intraday_chunk_pages(
             client,
             chunk,
             offset=0,
             trading_date=trading_date,
             use_minutes=True,
             budget=budget,
-            transport_errors=transport_errors,
-            soft_errors=soft_errors,
-        )
-        for sec in chunk:
-            budget.remaining()
-            try:
-                series = pages.get(sec)
-                if series is None:
-                    raise Rejected(Problem("read_failed", "历史分时响应为空。", subject=sec))
-                resolved[sec] = _intraday_from_minutes_series(
-                    series,
-                    ident=sec,
-                    trading_date=trading_date,
-                    tick=price_tick(sec),
-                    index_mode=is_index_security(sec),
-                    stamp_factory=stamp_factory,
-                )
-            except Rejected as exc:
-                if exc.problem.code != "read_failed":
-                    raise
-                failed[sec] = replace(exc.problem, subject=exc.problem.subject or sec)
-            except transport_errors:
+        ),
+        budget=budget,
+        transport_errors=transport_errors,
+        soft_errors=soft_errors,
+    )
+    for sec in securities:
+        budget.remaining()
+        try:
+            series = pages.get(sec)
+            if series is None:
+                raise Rejected(Problem("read_failed", "历史分时响应为空。", subject=sec))
+            resolved[sec] = _intraday_from_minutes_series(
+                series,
+                ident=sec,
+                trading_date=trading_date,
+                tick=price_tick(sec),
+                index_mode=is_index_security(sec),
+                stamp_factory=stamp_factory,
+            )
+        except Rejected as exc:
+            if exc.problem.code != "read_failed":
                 raise
-            except soft_errors:
-                failed[sec] = Problem("read_failed", "历史分时解析失败。", subject=sec)
+            failed[sec] = replace(exc.problem, subject=exc.problem.subject or sec)
+        except transport_errors:
+            raise
+        except soft_errors:
+            failed[sec] = Problem("read_failed", "历史分时解析失败。", subject=sec)
     return resolved, failed
 
 
@@ -1285,40 +1274,27 @@ def _share_capital_at_date(rows: tuple[ShareChangeRow, ...], trading_date: date)
     return (total_at, circulating_at), need_fallback
 
 
-def _read_historical_share_capital_from_changes(
+def _fetch_share_changes_chunk(
     client: Any,
-    security: Security,
-    live_today: date,
-    trading_date: date,
+    chunk: tuple[Security, ...],
     budget: Budget,
-    *,
-    entity_cache: HistoricalEntityCache | None,
-    transport_errors: tuple[type[BaseException], ...],
-    soft_errors: tuple[type[BaseException], ...],
-) -> tuple[ShareCapitalPair, bool]:
-    cached_rows = entity_cache.get_share_changes(live_today, security) if entity_cache is not None else None
-    if cached_rows is not None:
-        return _share_capital_at_date(cached_rows, trading_date)
-    code = symbol(security)
-    try:
-        changes = budget.read(lambda code=code: client.corporate.capital_changes(code))
-        if changes is None:
-            return (None, None), False
-        check_identity(changes, security)
-        rows = sorted(
-            (parsed for row in changes.records if (parsed := _parse_share_change_row(row, security)) is not None),
-            key=lambda item: item[0],
-        )
-    except (Rejected, *transport_errors):
-        raise
-    except soft_errors:
-        budget.remaining()
-        return (None, None), False
-
-    cached_tuple = tuple(rows)
-    if entity_cache is not None:
-        entity_cache.put_share_changes(live_today, security, cached_tuple)
-    return _share_capital_at_date(cached_tuple, trading_date)
+) -> dict[Security, Any]:
+    codes = [symbol(sec) for sec in chunk]
+    if len(chunk) == 1:
+        raw = budget.read(lambda code=codes[0]: client.corporate.capital_changes(code))
+        return {chunk[0]: raw} if raw is not None else {}
+    batch = budget.read(lambda codes=codes: client.corporate.capital_changes(codes))
+    if batch is None:
+        return {}
+    if getattr(batch, "blocks", None) is not None:
+        by_code = index_batch_blocks(batch)
+        return {sec: block for sec, code in zip(chunk, codes, strict=True) if (block := by_code.get(code)) is not None}
+    key = block_full_code(batch)
+    if key is not None:
+        for sec, code in zip(chunk, codes, strict=True):
+            if code == key:
+                return {sec: batch}
+    return {}
 
 
 def _fetch_historical_finance_chunk(
@@ -1471,12 +1447,8 @@ def _fetch_money_flow_daily_chunk(
         return {chunk[0]: client.money_flow.daily(codes[0])}
     batch = client.money_flow.daily(codes)
     budget.remaining()
-    by_full_code: dict[str, Any] = {}
-    for block in getattr(batch, "blocks", ()) or ():
-        full = getattr(block, "full_code", None)
-        if isinstance(full, str):
-            by_full_code[full.strip().lower()] = block
-    return {sec: by_full_code.get(symbol(sec)) for sec in chunk}
+    by_full_code = index_batch_blocks(batch)
+    return {sec: by_full_code.get(code) for sec, code in zip(chunk, codes, strict=True)}
 
 
 def _fetch_money_flow_history_chunk(
@@ -1603,19 +1575,55 @@ def read_historical_day_facts(
 
     shares_map: dict[Security, ShareCapitalPair] = {}
     finance_fallback_targets: list[Security] = []
+    resolved_share_rows: dict[Security, tuple[ShareChangeRow, ...]] = {}
+    share_change_missing: list[Security] = []
     for security in valid_securities:
         if not is_ordinary_stock(security):
             continue
-        share_pair, need_fallback = _read_historical_share_capital_from_changes(
-            client,
-            security,
-            day,
-            trading_date,
-            budget,
-            entity_cache=entity_cache,
+        cached_rows = entity_cache.get_share_changes(day, security) if entity_cache is not None else None
+        if cached_rows is not None:
+            resolved_share_rows[security] = cached_rows
+        else:
+            share_change_missing.append(security)
+
+    if share_change_missing:
+        raw_share_changes = _read_chunked_with_soft_fallback(
+            tuple(share_change_missing),
+            lambda chunk: _fetch_share_changes_chunk(client, chunk, budget),
+            budget=budget,
             transport_errors=transport_errors,
             soft_errors=soft_errors,
+            chunk_size=_CAPITAL_CHANGE_BATCH_SIZE,
         )
+        for security in share_change_missing:
+            block = raw_share_changes.get(security)
+            if block is None:
+                shares_map[security] = (None, None)
+                continue
+            try:
+                check_identity(block, security)
+                rows = tuple(
+                    sorted(
+                        (
+                            parsed
+                            for row in block.records
+                            if (parsed := _parse_share_change_row(row, security)) is not None
+                        ),
+                        key=lambda item: item[0],
+                    )
+                )
+            except (Rejected, *transport_errors):
+                raise
+            except soft_errors:
+                budget.remaining()
+                shares_map[security] = (None, None)
+                continue
+            if entity_cache is not None:
+                entity_cache.put_share_changes(day, security, rows)
+            resolved_share_rows[security] = rows
+
+    for security, rows in resolved_share_rows.items():
+        share_pair, need_fallback = _share_capital_at_date(rows, trading_date)
         shares_map[security] = share_pair
         if need_fallback:
             cached_finance = entity_cache.get_finance_shares(day, security) if entity_cache is not None else None

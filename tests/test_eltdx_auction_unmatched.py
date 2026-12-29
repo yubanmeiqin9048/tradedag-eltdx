@@ -236,7 +236,6 @@ def test_open_auction_unmatched_rejects_stale_day_or_future_points() -> None:
         assert q_future.auction_unmatched_ratio is None
         assert q_future.problems == ()
 
-        client.transport.server_date = date(2026, 11, 19)
         client.session.heartbeat.return_value = Row(server_date=date(2026, 11, 19))
         client.auctions.series.return_value = _series(
             STOCK,

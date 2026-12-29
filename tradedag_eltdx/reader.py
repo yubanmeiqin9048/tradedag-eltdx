@@ -60,7 +60,9 @@ from .historical import (
 from .historical import (
     HistoricalEntityCache,
     Prices,
+    block_full_code,
     has_preceding_morning_close,
+    index_batch_blocks,
     read_capital_changes,
     read_daily_bars_range,
     read_historical_day_facts,
@@ -770,11 +772,7 @@ class EltdxMarketCapability(MarketCapability):
         """
         return self._slot.run(deadline, lambda budget: self._auction(security, day, session, budget), stop=stop)
 
-    def _session_date(self, day: date, budget: Budget) -> date | None:
-        transport = getattr(self._client, "transport", None)
-        current = getattr(transport, "server_date", None)
-        if type(current) is date and current == day:
-            return current
+    def _session_date(self, budget: Budget) -> date | None:
         ack = budget.read(lambda: self._client.session.heartbeat())
         value = getattr(ack, "server_date", None)
         return value if type(value) is date else None
@@ -813,11 +811,7 @@ class EltdxMarketCapability(MarketCapability):
             or has_future_tick
             or page.trading_date not in (None, day)
             or matches[0].trade_datetime not in (None, at)
-            or (
-                page.trading_date is None
-                and matches[0].trade_datetime is None
-                and self._session_date(day, budget) != day
-            )
+            or (page.trading_date is None and matches[0].trade_datetime is None and self._session_date(budget) != day)
         ):
             problem = Problem("missing_input", "当日明细无法核实唯一的最终竞价成交。", subject=security)
             return AuctionResult(security, self._stamp(), session, None, None, problem)
@@ -955,6 +949,18 @@ class EltdxMarketCapability(MarketCapability):
                 else:
                     iopv_targets = set()
                     iopv_map, iopv_failed = {}, False
+                flow_map: dict[str, Any] = {}
+                if "main_net_inflow" in fields and received_at.astimezone(BEIJING).time() >= time(9, 30):
+                    flow_targets = tuple(sec for sec in valid_batch if sec in records and not is_index_security(sec))
+                    if flow_targets:
+                        flow_codes = [symbol(sec) for sec in flow_targets]
+                        if len(flow_codes) == 1:
+                            raw_flow = budget.read(lambda code=flow_codes[0]: self._client.money_flow.daily(code))
+                            if raw_flow is not None and (key := block_full_code(raw_flow)) is not None:
+                                flow_map[key] = raw_flow
+                        else:
+                            batch_flow = budget.read(lambda codes=flow_codes: self._client.money_flow.daily(codes))
+                            flow_map = index_batch_blocks(batch_flow)
                 for security in valid_batch:
                     if security not in records:
                         result[security] = _missing(security)
@@ -984,7 +990,6 @@ class EltdxMarketCapability(MarketCapability):
                     if is_index_security(security):
                         result[security] = quote
                         continue
-                    code = market_symbol(security)
                     if {"auction_price", "auction_amount"}.intersection(fields) and quote.open is not None:
                         final = self._auction(security, day, "open", budget)
                         if final.price == quote.open:
@@ -1010,8 +1015,8 @@ class EltdxMarketCapability(MarketCapability):
                                 auction_unmatched_ratio=unmatched_ratio,
                             )
                     if "main_net_inflow" in fields and received_at.astimezone(BEIJING).time() >= time(9, 30):
-                        flow = budget.read(lambda code=code: self._client.money_flow.daily(code))
-                        if getattr(flow, "full_code", None) == symbol(security):
+                        flow = flow_map.get(symbol(security))
+                        if flow is not None:
                             today = next((row for row in flow.records if row.date == day), None)
                             if today is not None:
                                 source_time = getattr(today, "source_time", None)
@@ -1040,7 +1045,7 @@ class EltdxMarketCapability(MarketCapability):
             series_day = getattr(series, "trading_date", None)
             if series_day not in (None, day):
                 return None, None, False
-            if series_day is None and self._session_date(day, budget) != day:
+            if series_day is None and self._session_date(budget) != day:
                 return None, None, False
             now_bj = received_at.astimezone(BEIJING)
             max_seconds = now_bj.hour * 3600 + now_bj.minute * 60 + now_bj.second + 60
@@ -1429,12 +1434,13 @@ class EltdxMarketCapability(MarketCapability):
             return {}
 
         def collect(budget: Budget) -> dict[Security, HistoricalIntraday | Problem]:
+            day = self.clock.now().astimezone(BEIJING).date()
             directory_ok: list[Security] = []
             result: dict[Security, HistoricalIntraday | Problem] = {}
             for sec in unique:
                 budget.remaining()
                 try:
-                    self._preload_directory(sec, budget)
+                    self._security_info(sec, day, budget)
                 except _DirectoryInvalid as exc:
                     result[sec] = exc.problem
                 except Rejected as exc:

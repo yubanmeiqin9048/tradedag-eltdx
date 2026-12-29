@@ -63,7 +63,6 @@ def sdk() -> Mock:
         price_base_raw_f32=None,
         column=lambda _name: (),
     )
-    client.transport.server_date = START.date()
     client.session.heartbeat.return_value = Row(server_date=START.date())
     return client
 

@@ -1233,7 +1233,7 @@ def test_native_belong_board_reader_queries_symbol_belong_board_cmd(monkeypatch:
     monkeypatch.setitem(sys.modules, "eltdx.mac.hosts", fake_hosts)
 
     reader = reader_mod.native_belong_board_reader()
-    budget = transport_mod.Budget(Clock(), END, 5.0, errors=transport_mod.EltdxErrorTypes())
+    budget = transport_mod.Budget(Clock(), END, errors=transport_mod.EltdxErrorTypes())
     result = reader((STOCK, SH_ETF), budget)
     assert executed == [(0, "000001"), (1, "510300")]
     assert result == {STOCK: frozenset({"银行", "人工智能"})}

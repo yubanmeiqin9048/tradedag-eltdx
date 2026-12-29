@@ -1254,3 +1254,200 @@ def test_intraday_bars_many_falls_back_to_minutes_history_for_old_dates_and_miss
         client.bars.get.assert_not_called()
     finally:
         plugin.close()
+
+
+def test_intraday_bars_many_stops_early_on_exhausted_window_and_falls_back_to_minutes_history() -> None:
+    target_day = START.date() - timedelta(days=90)
+    bar_day = START.date() + timedelta(days=1)
+    client = sdk()
+    bar_calls: list[tuple[str | list[str], int]] = []
+
+    def get_bars(code: str | list[str], **kwargs: object) -> Row:
+        start = int(kwargs["start"]) if isinstance(kwargs["start"], int) else -1
+        bar_calls.append((code, start))
+        assert isinstance(code, str)
+        assert start == 0
+        return Row(
+            exchange=code[:2],
+            code=code[2:],
+            market_id=0,
+            bars=[
+                _kline(
+                    datetime(bar_day.year, bar_day.month, bar_day.day, 9, 31, tzinfo=BEIJING),
+                    open_milli=10000,
+                    high_milli=10050,
+                    low_milli=9980,
+                    close_milli=10020,
+                )
+            ],
+        )
+
+    minute_calls: list[tuple[str | list[str], date]] = []
+
+    def get_minutes(code: str | list[str], trading_date: date) -> Row:
+        minute_calls.append((code, trading_date))
+        assert isinstance(code, str)
+        return Row(
+            exchange=code[:2],
+            code=code[2:],
+            market_id=0,
+            trading_date=trading_date,
+            prev_close=9.80,
+            open_price=9.85,
+            points=tuple(_minute_points(trading_date, base_milli=9850, step_milli=10, volume=6)),
+        )
+
+    client.bars.get.side_effect = get_bars
+    client.minutes.history.side_effect = get_minutes
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        out = cap.intraday_bars_many((STOCK,), target_day, END)
+        entry = out[STOCK]
+        assert isinstance(entry, HistoricalIntraday)
+        assert entry.series_kind == "tick_series"
+        assert len(entry.bars) == 240
+        assert bar_calls == [("sz000001", 0)]
+        assert minute_calls == [("sz000001", target_day)]
+    finally:
+        plugin.close()
+
+
+def test_intraday_bars_many_isolates_directory_invalid_and_duplicate_1m_bar() -> None:
+    other = Security("SH", "600000")
+    target_day = date(2026, 11, 19)
+    prev_day = date(2026, 11, 18)
+    client = sdk()
+    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
+        []
+        if start
+        else [
+            Row(exchange="sh", code="551000", name="错位ETF", category="etf", multiple=100, decimal=2),
+            Row(exchange="sh", code="600000", name="浦发银行", category="a_share", multiple=100, decimal=2),
+        ]
+        if market == "sh"
+        else [Row(exchange="sz", code="000001", name="平安银行", category="a_share", multiple=100, decimal=2)]
+    )
+    dup_at = datetime(target_day.year, target_day.month, target_day.day, 9, 31, tzinfo=BEIJING)
+
+    def batch_bars(codes: str | list[str], **kwargs: object) -> dict[str, Row]:
+        assert codes == ["sz000001", "sh600000"]
+        if kwargs["start"] != 0:
+            return {
+                code: Row(exchange=code[:2], code=code[2:], market_id=int(code.startswith("sh")), bars=[])
+                for code in codes
+            }
+        return {
+            "sz000001": Row(
+                exchange="sz",
+                code="000001",
+                market_id=0,
+                bars=[
+                    _kline(dup_at, open_milli=10000, high_milli=10100, low_milli=9950, close_milli=10050),
+                    _kline(dup_at, open_milli=10000, high_milli=10100, low_milli=9950, close_milli=10050),
+                ],
+            ),
+            "sh600000": Row(
+                exchange="sh",
+                code="600000",
+                market_id=1,
+                bars=[
+                    _kline(
+                        datetime(prev_day.year, prev_day.month, prev_day.day, 15, 0, tzinfo=BEIJING),
+                        open_milli=9900,
+                        high_milli=9950,
+                        low_milli=9850,
+                        close_milli=9920,
+                    ),
+                    _kline(dup_at, open_milli=10000, high_milli=10080, low_milli=9980, close_milli=10040),
+                ],
+            ),
+        }
+
+    client.bars.get.side_effect = batch_bars
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        out = cap.intraday_bars_many((ETF_551, STOCK, other), target_day, END)
+        etf_entry = out[ETF_551]
+        stock_entry = out[STOCK]
+        other_entry = out[other]
+        assert isinstance(etf_entry, Problem) and etf_entry.code == "read_failed" and etf_entry.subject == ETF_551
+        assert isinstance(stock_entry, Problem) and stock_entry.code == "read_failed" and stock_entry.subject == STOCK
+        assert isinstance(other_entry, HistoricalIntraday) and other_entry.series_kind == "ohlc"
+        assert other_entry.previous_close == Decimal("9.92")
+        assert [b.close for b in other_entry.bars] == [Decimal("10.04")]
+        client.minutes.history.assert_not_called()
+    finally:
+        plugin.close()
+
+
+def test_intraday_bars_many_single_fallback_passes_scalar_str() -> None:
+    other = Security("SH", "600000")
+    target_day = date(2026, 11, 19)
+    prev_day = date(2026, 11, 18)
+    old_day = date(2025, 5, 6)
+    client = sdk()
+    bar_calls: list[str | list[str]] = []
+    minute_calls: list[str | list[str]] = []
+
+    def fallback_bars(code: str | list[str], **kwargs: object) -> Row | dict[str, Row]:
+        bar_calls.append(code)
+        if isinstance(code, list):
+            raise EltdxError("batch bars failed")
+        if code == "sz000001":
+            raise EltdxError("single bar failed")
+        return Row(
+            exchange="sh",
+            code="600000",
+            market_id=1,
+            bars=[
+                _kline(
+                    datetime(prev_day.year, prev_day.month, prev_day.day, 15, 0, tzinfo=BEIJING),
+                    open_milli=10000,
+                    high_milli=10050,
+                    low_milli=9950,
+                    close_milli=10010,
+                ),
+                _kline(
+                    datetime(target_day.year, target_day.month, target_day.day, 9, 31, tzinfo=BEIJING),
+                    open_milli=10020,
+                    high_milli=10080,
+                    low_milli=10000,
+                    close_milli=10050,
+                ),
+            ],
+        )
+
+    def fallback_minutes(code: str | list[str], trading_date: date) -> Row:
+        minute_calls.append(code)
+        if isinstance(code, list):
+            raise EltdxError("batch minutes failed")
+        return Row(
+            exchange=code[:2],
+            code=code[2:],
+            market_id=int(code.startswith("sh")),
+            trading_date=trading_date,
+            prev_close=12.0,
+            open_price=12.1,
+            points=tuple(_minute_points(trading_date, base_milli=12100, step_milli=10, volume=5)),
+        )
+
+    client.bars.get.side_effect = fallback_bars
+    client.minutes.history.side_effect = fallback_minutes
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        recent = cap.intraday_bars_many((STOCK, other), target_day, END)
+        assert bar_calls == [["sz000001", "sh600000"], "sz000001", "sh600000"]
+        assert minute_calls == ["sz000001"]
+        recent_stock = recent[STOCK]
+        recent_other = recent[other]
+        assert isinstance(recent_stock, HistoricalIntraday) and recent_stock.series_kind == "tick_series"
+        assert isinstance(recent_other, HistoricalIntraday) and recent_other.series_kind == "ohlc"
+
+        minute_calls.clear()
+        old = cap.intraday_bars_many((STOCK, other), old_day, END)
+        assert minute_calls == [["sz000001", "sh600000"], "sz000001", "sh600000"]
+        assert all(
+            isinstance(entry, HistoricalIntraday) and entry.series_kind == "tick_series" for entry in old.values()
+        )
+    finally:
+        plugin.close()

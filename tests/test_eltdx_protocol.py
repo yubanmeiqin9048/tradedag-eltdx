@@ -158,7 +158,7 @@ def test_final_auction_uses_formal_trade_and_ignores_indicative_snapshots(
         result = cap.auction(STOCK, at.date(), session, at + timedelta(seconds=5))
         assert (result.security, result.session, result.price, result.shares) == (STOCK, session, 10, 8300)
         assert result.problem is None and result.stamp.trading_date == at.date() and result.stamp.source_time == at
-        client.session.heartbeat.assert_not_called()
+        client.session.heartbeat.assert_called_once_with()
     finally:
         plugin.close()
 
@@ -187,7 +187,6 @@ def test_auction_verifies_session_date_refreshes_stale_connection_and_rejects_fu
     tick = _tick(565, "opening_match", 0)
     plugin, cap = open_capability(Clock(at), client)
     try:
-        client.transport.server_date = day - timedelta(days=1)
         client.session.heartbeat.return_value = Row(server_date=day - timedelta(days=1))
         client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (tick,))
         stale_server = cap.auction(STOCK, day, "open", at + timedelta(minutes=1))
@@ -200,7 +199,6 @@ def test_auction_verifies_session_date_refreshes_stale_connection_and_rejects_fu
         assert refreshed.price == 10 and refreshed.shares == 0 and refreshed.problem is None
         client.session.heartbeat.assert_called_once_with()
 
-        client.transport.server_date = day
         client.session.heartbeat.reset_mock()
         client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (tick, _tick(900, "trade")))
         leftover = cap.auction(STOCK, day, "open", at + timedelta(minutes=1))
@@ -222,7 +220,6 @@ def test_auction_verifies_session_date_refreshes_stale_connection_and_rejects_fu
 def test_auction_and_flow_require_same_day_records(offset: int) -> None:
     client = sdk()
     day = START.date() - timedelta(days=offset)
-    client.transport.server_date = day
     client.session.heartbeat.return_value = Row(server_date=day)
     client.quotes.get_snapshots.return_value = [record(open_price=10, open_amount_yuan=83000)]
     client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (_tick(565, "opening_match"),))
@@ -745,5 +742,49 @@ def test_eltdx_sdk_exceptions_map_to_timeout_read_failed_and_field_problems(capl
         quote = cap.quote(STOCK, END)
         assert quote.last == Decimal("8.4")
         assert {p.field for p in quote.problems} == {"bids", "asks"}
+    finally:
+        plugin.close()
+
+
+def test_quote_many_batches_money_flow_daily_for_multiple_securities() -> None:
+    other = Security("SH", "600000")
+    stale = Security("SZ", "000002")
+    missing = Security("SZ", "000003")
+    index = Security("SH", "000300")
+    day = START.date()
+    client = sdk()
+    client.quotes.get_snapshots.return_value = [
+        record(last_price=8.4, pre_close_price=8.0, open_price=8.1),
+        Row(exchange="sh", code="600000", market_id=1, last_price=10.2, pre_close_price=10.0, open_price=10.0),
+        Row(exchange="sz", code="000002", market_id=0, last_price=7.5, pre_close_price=7.4, open_price=7.4),
+        Row(exchange="sh", code="000300", market_id=1, last_price=3900.0, pre_close_price=3880.0, open_price=3890.0),
+    ]
+    client.money_flow.daily.return_value = Row(
+        blocks=(
+            Row(full_code="sz000001", records=(Row(date=day, main_net=125000.5, source_time=START),)),
+            Row(exchange="sh", code="600000", records=(Row(date=day, main_net=-45000.0, source_time=None),)),
+            Row(full_code="sz000002", records=(Row(date=day - timedelta(days=1), main_net=9999.0),)),
+        )
+    )
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        out = cap.quote_many((STOCK, other, stale, missing, index), END, fields=("last", "main_net_inflow"))
+        client.money_flow.daily.assert_called_once_with(["sz000001", "sh600000", "sz000002"])
+        q_stock = out[STOCK]
+        q_other = out[other]
+        q_stale = out[stale]
+        q_missing = out[missing]
+        q_index = out[index]
+        assert isinstance(q_stock, Quote)
+        assert q_stock.main_net_inflow == Decimal("125000.5")
+        assert q_stock.flow_stamp is not None and q_stock.flow_stamp.source_time == START
+        assert isinstance(q_other, Quote)
+        assert q_other.main_net_inflow == Decimal("-45000.0")
+        assert q_other.flow_stamp is not None
+        assert isinstance(q_stale, Quote)
+        assert q_stale.main_net_inflow is None and q_stale.flow_stamp is None
+        assert isinstance(q_missing, Problem) and q_missing.code == "missing_input"
+        assert isinstance(q_index, Quote)
+        assert q_index.main_net_inflow is None and q_index.flow_stamp is None
     finally:
         plugin.close()

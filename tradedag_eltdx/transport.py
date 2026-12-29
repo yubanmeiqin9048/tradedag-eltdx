@@ -62,16 +62,12 @@ class Budget:
         self,
         clock: Clock,
         deadline: datetime,
-        seconds: float | None = None,
         *,
         stop: StopSignal | None = None,
         errors: EltdxErrorTypes | None = None,
     ) -> None:
         self.clock = clock
-        left = (deadline - clock.now()).total_seconds()
-        if seconds is not None:
-            left = min(left, seconds)
-        self._end = clock.monotonic() + left
+        self._end = clock.monotonic() + (deadline - clock.now()).total_seconds()
         self._stop = stop
         self._errors = errors or EltdxErrorTypes()
 
@@ -184,7 +180,6 @@ class RequestSlot:
         deadline: datetime,
         operation: Callable[[Budget], T],
         *,
-        seconds: float | None = None,
         stop: StopSignal | None = None,
     ) -> T:
         """
@@ -192,12 +187,11 @@ class RequestSlot:
 
         :param deadline: 本次调用的绝对截止时点。
         :param operation: 接收 `Budget` 并执行读取的闭包。
-        :param seconds: 可选单次读取上限秒数；不传时预算完全跟随调用方 `deadline`。
         :param stop: 可选协作停止信号。
         :return: 原生读取结果。
         :raises Rejected: 超时、停止或上游异常时抛出脱敏错误。
         """
-        budget = Budget(self.clock, deadline, seconds, stop=stop, errors=self._errors)
+        budget = Budget(self.clock, deadline, stop=stop, errors=self._errors)
         if not self._slot.acquire(timeout=budget.remaining()):
             raise _timeout()
         submitted = False
