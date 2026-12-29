@@ -123,6 +123,7 @@ def test_historical_trades_decodes_ordinary_stock_opening_continuous_closing_and
         assert result.trading_date == target_day
         assert result.stamp.source == "eltdx"
         assert result.previous_close == Decimal("10.00")
+        assert result.timestamp_precision == "minute"
         assert result.ticks == (
             HistoricalTradeTick(
                 index=0,
@@ -236,6 +237,7 @@ def test_historical_trades_decodes_etf_three_decimals_including_sh551_and_valida
         res_551 = cap.historical_trades(ETF_551, target_day, END)
         assert events[:2] == ["codes:sh", "trades:sh551000:0"]
         assert res_551.previous_close == Decimal("3.841")
+        assert res_551.timestamp_precision == "minute"
         assert [t.price for t in res_551.ticks] == [Decimal("3.841"), Decimal("3.846")]
         assert [t.shares for t in res_551.ticks] == [2500, 1000]
         assert [t.kind for t in res_551.ticks] == ["opening_match", "continuous"]
@@ -310,6 +312,7 @@ def test_historical_trades_stitches_multiple_pages_in_chronological_order() -> N
             (9, 1800),
         ]
         assert result.previous_close == Decimal("9.98")
+        assert result.timestamp_precision == "minute"
         assert [(t.index, t.timestamp.strftime("%H:%M"), t.price, t.shares, t.side, t.kind) for t in result.ticks] == [
             (0, "09:25", Decimal("10.00"), 1000, "neutral", "opening_match"),
             (1, "09:30", Decimal("10.01"), 200, "buy", "continuous"),

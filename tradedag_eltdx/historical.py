@@ -1442,7 +1442,14 @@ def read_historical_trades(
     ticks = _decode_trade_batch_pages(pages, trading_date, tick)
     if not ticks:
         raise Rejected(Problem("missing_input", "指定交易日无可用历史分笔成交明细。", subject=security))
-    return HistoricalTrades(security, trading_date, stamp_factory(), previous_close, ticks)
+    return HistoricalTrades(
+        security,
+        trading_date,
+        stamp_factory(),
+        previous_close,
+        ticks,
+        timestamp_precision="minute",
+    )
 
 
 def _historical_limit_eligible(security: Security, info: DirectoryInfo, trading_date: date) -> bool:
