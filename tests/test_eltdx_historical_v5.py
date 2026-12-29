@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from threading import Event
@@ -8,6 +9,8 @@ from eltdx.exceptions import EltdxError, ResponseTimeoutError, TransportError
 from helpers import BEIJING, END, START, STOCK, Clock, open_capability, record, sdk
 from tradedag_sdk import (
     CorporateAction,
+    HistoricalIntraday,
+    Problem,
     Rejected,
     Security,
 )
@@ -1125,5 +1128,129 @@ def test_intraday_bars_handles_midday_1300_alias_and_skips_1m_for_old_dates() ->
         assert len(historical.bars) == 240
         client.bars.get.assert_not_called()
         client.minutes.history.assert_called_once_with("sz000001", old_day)
+    finally:
+        plugin.close()
+
+
+def test_intraday_bars_many_recent_matches_single_for_all_fields() -> None:
+    other = Security("SH", "600000")
+    client = sdk()
+
+    def list_codes(market: str, start: int = 0, limit: int = 1600) -> list[Row]:
+        if start:
+            return []
+        if market == "sz":
+            return [Row(exchange="sz", code="000001", name="平安银行", category="a_share", multiple=100, decimal=2)]
+        return [Row(exchange="sh", code="600000", name="浦发银行", category="a_share", multiple=100, decimal=2)]
+
+    target_day = date(2026, 11, 19)
+    prev_day = date(2026, 11, 18)
+    next_day = date(2026, 11, 20)
+
+    def day_bars(base_milli: int) -> list[Row]:
+        return [
+            _kline(
+                datetime(prev_day.year, prev_day.month, prev_day.day, 15, 0, tzinfo=BEIJING),
+                open_milli=base_milli,
+                high_milli=base_milli + 50,
+                low_milli=base_milli - 20,
+                close_milli=base_milli + 20,
+            ),
+            _kline(
+                datetime(target_day.year, target_day.month, target_day.day, 9, 31, tzinfo=BEIJING),
+                open_milli=base_milli + 100,
+                high_milli=base_milli + 180,
+                low_milli=base_milli + 80,
+                close_milli=base_milli + 150,
+                volume_lots=25,
+            ),
+            _kline(
+                datetime(next_day.year, next_day.month, next_day.day, 9, 31, tzinfo=BEIJING),
+                open_milli=base_milli + 200,
+                high_milli=base_milli + 250,
+                low_milli=base_milli + 180,
+                close_milli=base_milli + 220,
+            ),
+        ]
+
+    series_by_symbol = {
+        "sz000001": day_bars(10000),
+        "sh600000": day_bars(20000),
+    }
+
+    def single_bars(code: str, **kwargs: object) -> Row:
+        assert isinstance(code, str)
+        bars = series_by_symbol[code] if kwargs["start"] == 0 else []
+        return Row(exchange=code[:2], code=code[2:], market_id=int(code.startswith("sh")), bars=bars)
+
+    def batch_bars(codes: list[str], **kwargs: object) -> dict[str, Row]:
+        assert isinstance(codes, list)
+        return {
+            code: Row(
+                exchange=code[:2],
+                code=code[2:],
+                market_id=int(code.startswith("sh")),
+                bars=series_by_symbol.get(code, []) if kwargs["start"] == 0 else [],
+            )
+            for code in codes
+        }
+
+    client.codes.list.side_effect = list_codes
+    client.bars.get.side_effect = single_bars
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        expected1 = cap.intraday_bars(STOCK, target_day, END)
+        expected2 = cap.intraday_bars(other, target_day, END)
+        client.bars.get.reset_mock()
+        client.bars.get.side_effect = batch_bars
+        got = cap.intraday_bars_many((STOCK, other), target_day, END)
+        assert set(got) == {STOCK, other}
+        got1 = got[STOCK]
+        got2 = got[other]
+        assert isinstance(got1, HistoricalIntraday) and isinstance(got2, HistoricalIntraday)
+        assert replace(got1, stamp=expected1.stamp) == expected1
+        assert replace(got2, stamp=expected2.stamp) == expected2
+        client.minutes.history.assert_not_called()
+    finally:
+        plugin.close()
+
+
+def test_intraday_bars_many_falls_back_to_minutes_history_for_old_dates_and_missing_members() -> None:
+    other = Security("SZ", "000002")
+    missing = Security("SZ", "000003")
+    client = sdk()
+
+    def minutes_series(code: str, trading_date: date) -> Row:
+        return Row(
+            exchange=code[:2],
+            code=code[2:],
+            market_id=int(code.startswith("sh")),
+            trading_date=trading_date,
+            prev_close=12.34,
+            open_price=12.40,
+            points=_minute_points(trading_date, base_milli=12400, step_milli=10, volume=7),
+        )
+
+    def minutes_single(code: str, trading_date: date) -> Row:
+        assert isinstance(code, str)
+        return minutes_series(code, trading_date)
+
+    def minutes_batch(codes: list[str], trading_date: date) -> dict[str, Row | None]:
+        return {code: (None if code == "sz000003" else minutes_series(code, trading_date)) for code in codes}
+
+    old_day = date(2025, 5, 6)
+    client.minutes.history.side_effect = minutes_single
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        expected = cap.intraday_bars(STOCK, old_day, END)
+        client.minutes.history.reset_mock()
+        client.minutes.history.side_effect = minutes_batch
+        got = cap.intraday_bars_many((STOCK, other, missing), old_day, END)
+        got_stock = got[STOCK]
+        assert isinstance(got_stock, HistoricalIntraday)
+        assert replace(got_stock, stamp=expected.stamp) == expected
+        miss_entry = got[missing]
+        assert isinstance(miss_entry, Problem) and miss_entry.code == "read_failed"
+        client.bars.get.assert_not_called()
     finally:
         plugin.close()

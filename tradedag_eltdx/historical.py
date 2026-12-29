@@ -1,7 +1,7 @@
 import math
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from threading import Lock
@@ -430,6 +430,91 @@ def _read_chunked_with_soft_fallback[T](
     return collected
 
 
+@dataclass
+class _OneMinuteAccumulator:
+    trading_date: date
+    day_bars: list[HistoricalMinuteBar]
+    seen_starts: set[datetime]
+    seen_newer: bool = False
+    seen_older: bool = False
+    prev_close: Decimal | None = None
+    first_raw: Any = None
+    earliest_day: date | None = None
+    next_offset: int = 0
+
+    @property
+    def exhausted_window(self) -> bool:
+        return (
+            not self.day_bars
+            and self.earliest_day is not None
+            and ((self.earliest_day - self.trading_date).days > _ONE_MINUTE_WINDOW_CALENDAR_DAYS)
+        )
+
+    def build(self, ident: Security, stamp_factory: Callable[[], Stamp]) -> HistoricalIntraday | None:
+        if not self.seen_older:
+            return None
+        if self.day_bars:
+            bars = tuple(reversed(self.day_bars))
+            prev_close = self.prev_close
+            if prev_close is None and self.first_raw is not None:
+                prev_close = _milli_price(
+                    getattr(self.first_raw, "last_close_price_milli", None), None, price_tick(ident)
+                )
+            return HistoricalIntraday(
+                ident,
+                self.trading_date,
+                stamp_factory(),
+                "ohlc",
+                prev_close,
+                bars[0].open,
+                bars,
+            )
+        if self.seen_newer:
+            return HistoricalIntraday(ident, self.trading_date, stamp_factory(), "ohlc", self.prev_close, None, ())
+        return None
+
+
+def _accumulate_1m_page(
+    acc: _OneMinuteAccumulator,
+    page: Any,
+    *,
+    ident: Security,
+    now_bj: datetime,
+    tick: Decimal,
+    index_mode: bool,
+) -> None:
+    offset = acc.next_offset
+    check_identity(page, ident)
+    bars_raw = page.bars
+    if not bars_raw:
+        return
+    preceded_by_morning_close = offset == 0 and has_preceding_morning_close(bars_raw)
+    for idx, raw in enumerate(reversed(bars_raw)):
+        start, end = bar_interval(
+            raw,
+            "1m",
+            now_bj=now_bj,
+            is_latest=(offset == 0 and idx == 0),
+            preceded_by_morning_close=preceded_by_morning_close,
+        )
+        bar_day = start.date()
+        acc.earliest_day = bar_day
+        if bar_day > acc.trading_date:
+            acc.seen_newer = True
+            continue
+        if bar_day == acc.trading_date:
+            if start in acc.seen_starts:
+                raise Rejected(Problem("read_failed", "1 分钟 K 线时间重复。", subject=ident))
+            acc.seen_starts.add(start)
+            acc.day_bars.append(_historical_minute_bar(raw, start, end, tick, index_mode=index_mode))
+            acc.first_raw = raw
+            continue
+        acc.seen_older = True
+        acc.prev_close = _milli_price(getattr(raw, "close_price_milli", None), getattr(raw, "close", None), tick)
+        break
+    acc.next_offset += len(bars_raw)
+
+
 def _intraday_from_1m_bars(
     client: Any,
     *,
@@ -442,16 +527,10 @@ def _intraday_from_1m_bars(
     stamp_factory: Callable[[], Stamp],
     budget: Budget,
 ) -> HistoricalIntraday | None:
-    day_bars: list[HistoricalMinuteBar] = []
-    seen_starts: set[datetime] = set()
-    seen_newer = False
-    seen_older = False
-    prev_close: Decimal | None = None
-    first_raw: Any = None
-    offset = 0
+    acc = _OneMinuteAccumulator(trading_date, [], set())
     for _ in range(_ONE_MINUTE_MAX_PAGES):
         page = budget.read(
-            lambda start=offset: client.bars.get(
+            lambda start=acc.next_offset: client.bars.get(
                 code,
                 period="1m",
                 adjust="none",
@@ -464,73 +543,21 @@ def _intraday_from_1m_bars(
         check_identity(page, ident)
         if not page.bars:
             break
-        preceded_by_morning_close = offset == 0 and has_preceding_morning_close(page.bars)
-        earliest_day: date | None = None
-        for idx, raw in enumerate(reversed(page.bars)):
-            start, end = bar_interval(
-                raw,
-                "1m",
-                now_bj=now_bj,
-                is_latest=(offset == 0 and idx == 0),
-                preceded_by_morning_close=preceded_by_morning_close,
-            )
-            bar_day = start.date()
-            earliest_day = bar_day
-            if bar_day > trading_date:
-                seen_newer = True
-                continue
-            if bar_day == trading_date:
-                if start in seen_starts:
-                    raise Rejected(Problem("read_failed", "1 分钟 K 线时间重复。", subject=ident))
-                seen_starts.add(start)
-                day_bars.append(_historical_minute_bar(raw, start, end, tick, index_mode=index_mode))
-                first_raw = raw
-                continue
-            seen_older = True
-            prev_close = _milli_price(getattr(raw, "close_price_milli", None), getattr(raw, "close", None), tick)
+        _accumulate_1m_page(acc, page, ident=ident, now_bj=now_bj, tick=tick, index_mode=index_mode)
+        if acc.seen_older or acc.exhausted_window:
             break
-        if seen_older:
-            break
-        if (
-            not day_bars
-            and earliest_day is not None
-            and (earliest_day - trading_date).days > _ONE_MINUTE_WINDOW_CALENDAR_DAYS
-        ):
-            break
-        offset += len(page.bars)
-
-    if not seen_older:
-        return None
-    if day_bars:
-        day_bars.reverse()
-        if prev_close is None and first_raw is not None:
-            prev_close = _milli_price(getattr(first_raw, "last_close_price_milli", None), None, tick)
-        return HistoricalIntraday(
-            ident,
-            trading_date,
-            stamp_factory(),
-            "ohlc",
-            prev_close,
-            day_bars[0].open,
-            tuple(day_bars),
-        )
-    if seen_newer:
-        return HistoricalIntraday(ident, trading_date, stamp_factory(), "ohlc", prev_close, None, ())
-    return None
+    return acc.build(ident, stamp_factory)
 
 
-def _intraday_from_minutes_history(
-    client: Any,
+def _intraday_from_minutes_series(
+    series: Any,
     *,
     ident: Security,
-    code: str,
     trading_date: date,
     tick: Decimal,
     index_mode: bool,
     stamp_factory: Callable[[], Stamp],
-    budget: Budget,
 ) -> HistoricalIntraday:
-    series = budget.read(lambda: client.minutes.history(code, trading_date))
     if series is None:
         raise Rejected(Problem("read_failed", "历史分时响应为空。", subject=ident))
     check_identity(series, ident)
@@ -613,16 +640,300 @@ def read_intraday_bars(
         )
         if recent is not None:
             return recent
-    return _intraday_from_minutes_history(
-        client,
+    series = budget.read(lambda: client.minutes.history(code, trading_date))
+    return _intraday_from_minutes_series(
+        series,
         ident=security,
-        code=code,
         trading_date=trading_date,
         tick=tick,
         index_mode=index_mode,
         stamp_factory=stamp_factory,
-        budget=budget,
     )
+
+
+def _batch_pages_map(raw: Any, securities: tuple[Security, ...]) -> dict[Security, Any]:
+    if isinstance(raw, dict):
+        mapped: dict[Security, Any] = {}
+        by_code = {f"{sec.market.lower()}{sec.code}": sec for sec in securities}
+        for key, value in raw.items():
+            sec = by_code.get(str(key).lower())
+            if sec is not None and value is not None:
+                mapped[sec] = value
+        return mapped
+    if raw is None:
+        return {}
+    return {
+        Security(item.exchange.upper(), item.code): item
+        for item in raw
+        if isinstance(getattr(item, "exchange", None), str) and isinstance(getattr(item, "code", None), str)
+    }
+
+
+def _fetch_intraday_chunk_pages(
+    client: Any,
+    chunk: tuple[Security, ...],
+    *,
+    offset: int,
+    trading_date: date,
+    use_minutes: bool,
+    budget: Budget,
+) -> dict[Security, Any]:
+    codes = [f"{sec.market.lower()}{sec.code}" for sec in chunk]
+    if use_minutes:
+        raw = budget.read(lambda: client.minutes.history(codes, trading_date))
+    else:
+        raw = budget.read(
+            lambda: client.bars.get(
+                codes,
+                period="1m",
+                adjust="none",
+                start=offset,
+                count=_KLINE_PAGE_SIZE,
+                all_pages=False,
+                bar_time="start",
+            )
+        )
+    return _batch_pages_map(raw, chunk)
+
+
+def _fetch_intraday_pages_with_fallback(
+    client: Any,
+    targets: tuple[Security, ...],
+    *,
+    offset: int,
+    trading_date: date,
+    use_minutes: bool,
+    budget: Budget,
+    transport_errors: tuple[type[BaseException], ...],
+    soft_errors: tuple[type[BaseException], ...],
+) -> dict[Security, Any]:
+    pages: dict[Security, Any] = {}
+    for chunk_start in range(0, len(targets), _BATCH_CHUNK_SIZE):
+        chunk = targets[chunk_start : chunk_start + _BATCH_CHUNK_SIZE]
+        budget.remaining()
+        try:
+            pages.update(
+                _fetch_intraday_chunk_pages(
+                    client, chunk, offset=offset, trading_date=trading_date, use_minutes=use_minutes, budget=budget
+                )
+            )
+        except (Rejected, *transport_errors):
+            raise
+        except soft_errors:
+            budget.remaining()
+            if len(chunk) == 1:
+                continue
+            for sec in chunk:
+                try:
+                    pages.update(
+                        _fetch_intraday_chunk_pages(
+                            client,
+                            (sec,),
+                            offset=offset,
+                            trading_date=trading_date,
+                            use_minutes=use_minutes,
+                            budget=budget,
+                        )
+                    )
+                except (Rejected, *transport_errors):
+                    raise
+                except soft_errors:
+                    budget.remaining()
+    return pages
+
+
+def _read_intraday_1m_batches(
+    client: Any,
+    securities: tuple[Security, ...],
+    *,
+    trading_date: date,
+    now_bj: datetime,
+    stamp_factory: Callable[[], Stamp],
+    budget: Budget,
+    transport_errors: tuple[type[BaseException], ...],
+    soft_errors: tuple[type[BaseException], ...],
+) -> tuple[dict[Security, HistoricalIntraday], dict[Security, Problem], list[Security]]:
+    resolved: dict[Security, HistoricalIntraday] = {}
+    failed: dict[Security, Problem] = {}
+    accs: dict[Security, _OneMinuteAccumulator] = {}
+    missing_pages: dict[Security, int] = {}
+    minutes_only: set[Security] = set()
+    pending = list(securities)
+    for _ in range(_ONE_MINUTE_MAX_PAGES):
+        if not pending:
+            break
+        offsets = {sec: accs[sec].next_offset for sec in pending if sec in accs}
+        grouped: dict[int, list[Security]] = {}
+        for sec in pending:
+            grouped.setdefault(offsets.get(sec, 0), []).append(sec)
+        pages: dict[Security, Any] = {}
+        for offset, group in grouped.items():
+            pages.update(
+                _fetch_intraday_pages_with_fallback(
+                    client,
+                    tuple(group),
+                    offset=offset,
+                    trading_date=trading_date,
+                    use_minutes=False,
+                    budget=budget,
+                    transport_errors=transport_errors,
+                    soft_errors=soft_errors,
+                )
+            )
+        next_pending: list[Security] = []
+        for sec in pending:
+            budget.remaining()
+            acc = accs.get(sec)
+            if acc is None:
+                acc = _OneMinuteAccumulator(trading_date, [], set())
+                accs[sec] = acc
+            try:
+                page = pages.get(sec)
+                if page is None:
+                    missing_pages[sec] = missing_pages.get(sec, 0) + 1
+                    if missing_pages[sec] >= 2:
+                        minutes_only.add(sec)
+                    else:
+                        next_pending.append(sec)
+                    continue
+                if not getattr(page, "bars", ()):
+                    check_identity(page, sec)
+                    built = acc.build(sec, stamp_factory)
+                    if built is not None:
+                        resolved[sec] = built
+                    else:
+                        minutes_only.add(sec)
+                    continue
+                _accumulate_1m_page(
+                    acc,
+                    page,
+                    ident=sec,
+                    now_bj=now_bj,
+                    tick=price_tick(sec),
+                    index_mode=is_index_security(sec),
+                )
+                if acc.seen_older:
+                    built = acc.build(sec, stamp_factory)
+                    if built is not None:
+                        resolved[sec] = built
+                        continue
+                next_pending.append(sec)
+            except (Rejected, *transport_errors):
+                raise
+            except soft_errors:
+                failed[sec] = Problem("read_failed", "历史分时解析失败。", subject=sec)
+        pending = [sec for sec in next_pending if sec not in resolved and sec not in failed and sec not in minutes_only]
+    fallback = [sec for sec in securities if sec in pending or sec in minutes_only]
+    return resolved, failed, fallback
+
+
+def _read_intraday_minutes_batches(
+    client: Any,
+    securities: tuple[Security, ...],
+    *,
+    trading_date: date,
+    stamp_factory: Callable[[], Stamp],
+    budget: Budget,
+    transport_errors: tuple[type[BaseException], ...],
+    soft_errors: tuple[type[BaseException], ...],
+) -> tuple[dict[Security, HistoricalIntraday], dict[Security, Problem]]:
+    resolved: dict[Security, HistoricalIntraday] = {}
+    failed: dict[Security, Problem] = {}
+    for chunk_start in range(0, len(securities), _BATCH_CHUNK_SIZE):
+        chunk = securities[chunk_start : chunk_start + _BATCH_CHUNK_SIZE]
+        budget.remaining()
+        pages = _fetch_intraday_pages_with_fallback(
+            client,
+            chunk,
+            offset=0,
+            trading_date=trading_date,
+            use_minutes=True,
+            budget=budget,
+            transport_errors=transport_errors,
+            soft_errors=soft_errors,
+        )
+        for sec in chunk:
+            budget.remaining()
+            try:
+                series = pages.get(sec)
+                if series is None:
+                    raise Rejected(Problem("read_failed", "历史分时响应为空。", subject=sec))
+                resolved[sec] = _intraday_from_minutes_series(
+                    series,
+                    ident=sec,
+                    trading_date=trading_date,
+                    tick=price_tick(sec),
+                    index_mode=is_index_security(sec),
+                    stamp_factory=stamp_factory,
+                )
+            except Rejected as exc:
+                if exc.problem.code != "read_failed":
+                    raise
+                failed[sec] = replace(exc.problem, subject=exc.problem.subject or sec)
+            except transport_errors:
+                raise
+            except soft_errors:
+                failed[sec] = Problem("read_failed", "历史分时解析失败。", subject=sec)
+    return resolved, failed
+
+
+def read_intraday_bars_many(
+    client: Any,
+    *,
+    securities: tuple[Security, ...],
+    trading_date: date,
+    now_bj: datetime,
+    stamp_factory: Callable[[], Stamp],
+    budget: Budget,
+    transport_errors: tuple[type[BaseException], ...],
+    soft_errors: tuple[type[BaseException], ...],
+) -> dict[Security, HistoricalIntraday | Problem]:
+    if (now_bj.date() - trading_date).days > _ONE_MINUTE_WINDOW_CALENDAR_DAYS:
+        resolved, failed = _read_intraday_minutes_batches(
+            client,
+            securities,
+            trading_date=trading_date,
+            stamp_factory=stamp_factory,
+            budget=budget,
+            transport_errors=transport_errors,
+            soft_errors=soft_errors,
+        )
+    else:
+        resolved, failed, fallback = _read_intraday_1m_batches(
+            client,
+            securities,
+            trading_date=trading_date,
+            now_bj=now_bj,
+            stamp_factory=stamp_factory,
+            budget=budget,
+            transport_errors=transport_errors,
+            soft_errors=soft_errors,
+        )
+        if fallback:
+            fallback_resolved, fallback_failed = _read_intraday_minutes_batches(
+                client,
+                tuple(fallback),
+                trading_date=trading_date,
+                stamp_factory=stamp_factory,
+                budget=budget,
+                transport_errors=transport_errors,
+                soft_errors=soft_errors,
+            )
+            resolved.update(fallback_resolved)
+            for sec in fallback:
+                failed.pop(sec, None)
+                if sec in fallback_failed:
+                    failed[sec] = fallback_failed[sec]
+
+    result: dict[Security, HistoricalIntraday | Problem] = {}
+    for sec in securities:
+        if sec in resolved:
+            result[sec] = resolved[sec]
+        elif sec in failed:
+            result[sec] = failed[sec]
+        else:
+            result[sec] = Problem("read_failed", "历史分时未返回有效数据。", subject=sec)
+    return result
 
 
 def _read_delisted_daily_bars(

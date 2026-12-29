@@ -66,6 +66,7 @@ from .historical import (
     read_historical_day_facts,
     read_historical_trades,
     read_intraday_bars,
+    read_intraday_bars_many,
     select_final_morning_auction_point,
 )
 from .historical import (
@@ -1406,6 +1407,57 @@ class EltdxMarketCapability(MarketCapability):
                 stamp_factory=self._stamp,
                 budget=budget,
             )
+
+        return self._slot.run(deadline, collect, stop=stop)
+
+    def intraday_bars_many(
+        self,
+        securities: tuple[Security, ...],
+        trading_date: date,
+        deadline: datetime,
+        *,
+        stop: StopSignal | None = None,
+    ) -> dict[Security, HistoricalIntraday | Problem]:
+        """
+        批量读取指定历史交易日的升序 1 分钟序列，序列口径与 `intraday_bars` 完全一致。
+        外层仍在单一请求槽内执行，内部使用上游原生批量接口并发拉取分页与分时序列。
+        """
+        unique = tuple(dict.fromkeys(Security(sec.market, sec.code) for sec in securities))
+        for security in unique:
+            market_symbol(security)
+        if not unique:
+            return {}
+
+        def collect(budget: Budget) -> dict[Security, HistoricalIntraday | Problem]:
+            directory_ok: list[Security] = []
+            result: dict[Security, HistoricalIntraday | Problem] = {}
+            for sec in unique:
+                budget.remaining()
+                try:
+                    self._preload_directory(sec, budget)
+                except _DirectoryInvalid as exc:
+                    result[sec] = exc.problem
+                except Rejected as exc:
+                    if exc.problem.code in ("missing_input", "unsupported"):
+                        result[sec] = exc.problem
+                    else:
+                        raise
+                else:
+                    directory_ok.append(sec)
+            if directory_ok:
+                result.update(
+                    read_intraday_bars_many(
+                        self._client,
+                        securities=tuple(directory_ok),
+                        trading_date=trading_date,
+                        now_bj=self.clock.now().astimezone(BEIJING),
+                        stamp_factory=self._stamp,
+                        budget=budget,
+                        transport_errors=self._errors.transport_errors,
+                        soft_errors=self._historical_soft_errors,
+                    )
+                )
+            return result
 
         return self._slot.run(deadline, collect, stop=stop)
 
