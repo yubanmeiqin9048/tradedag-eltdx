@@ -48,7 +48,7 @@ def _etf_snapshot(sec: Security, *, last: float = 1.234, prev: float = 1.200, op
     )
 
 
-def test_quote_many_preloads_directory_before_snapshots_on_cold_start_for_etfs() -> None:
+def test_quotes_preloads_directory_before_snapshots_on_cold_start_for_etfs() -> None:
     events: list[str] = []
     client = sdk()
 
@@ -215,7 +215,7 @@ def _raw_trade_tick(minutes: int, *, price_acc_raw: int, lots: int = 83, kind: s
         (SH_STOCK, Decimal("12.34")),
     ],
 )
-def test_auction_and_quote_many_scale_0fc5_price_acc_raw_by_security_tick(
+def test_auction_and_quotes_scale_0fc5_price_acc_raw_by_security_tick(
     security: Security, expected_price: Decimal
 ) -> None:
     client = sdk()
@@ -629,7 +629,7 @@ def test_facts_non_matching_directory_category_with_non_stock_multiple_or_decima
         plugin.close()
 
 
-def test_facts_many_skips_finance_and_industry_for_etfs_and_batches_mac_t0() -> None:
+def test_facts_skips_finance_and_industry_for_etfs_and_batches_mac_t0() -> None:
     client = sdk()
     listed = date(1991, 4, 3)
     client.codes.list.side_effect = lambda market, start=0, limit=1600: (
@@ -777,7 +777,7 @@ def test_native_mac_reader_chunks_t_plus_zero_batches_at_80(monkeypatch: pytest.
         plugin.close()
 
 
-def test_quote_many_reads_iopv_on_demand_via_mac_wire_and_nulls_non_positive_or_non_etf(
+def test_quotes_reads_iopv_on_demand_via_mac_wire_and_nulls_non_positive_or_non_etf(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from eltdx import mac
@@ -861,7 +861,7 @@ def test_quote_many_reads_iopv_on_demand_via_mac_wire_and_nulls_non_positive_or_
         (Decimal("1.23455"), Decimal("1.2346")),
     ],
 )
-def test_quote_many_iopv_quantization_and_invalid_values(raw_iopv: Any, expected: Decimal | None) -> None:
+def test_quotes_iopv_quantization_and_invalid_values(raw_iopv: Any, expected: Decimal | None) -> None:
     client = sdk()
     client.codes.list.side_effect = lambda market, start=0, limit=1600: [] if start else [_etf_dir_row(SH_ETF)]
     client.quotes.get_snapshots.return_value = [_etf_snapshot(SH_ETF)]
@@ -875,7 +875,7 @@ def test_quote_many_iopv_quantization_and_invalid_values(raw_iopv: Any, expected
         plugin.close()
 
 
-def test_quote_many_iopv_mac_outage_attaches_field_problem_without_losing_last_price() -> None:
+def test_quotes_iopv_mac_outage_attaches_field_problem_without_losing_last_price() -> None:
     client = sdk()
     client.codes.list.side_effect = lambda market, start=0, limit=1600: (
         []
@@ -908,7 +908,7 @@ def test_quote_many_iopv_mac_outage_attaches_field_problem_without_losing_last_p
         plugin.close()
 
 
-def test_quote_many_skips_mac_iopv_and_iopv_problem_when_directory_confirms_non_etf() -> None:
+def test_quotes_skips_mac_iopv_and_iopv_problem_when_directory_confirms_non_etf() -> None:
     client = sdk()
     client.codes.list.side_effect = lambda market, start=0, limit=1600: (
         []
@@ -1106,7 +1106,7 @@ def test_etf_regular_limits_derive_three_decimal_bounds_or_none(
         plugin.close()
 
 
-def test_etf_quote_many_reads_special_limits_only_when_limit_fields_requested() -> None:
+def test_etf_quotes_reads_special_limits_only_when_limit_fields_requested() -> None:
     client = sdk()
     client.codes.list.side_effect = lambda market, start=0, limit=1600: (
         [] if start else [_etf_dir_row(SH_STAR_588_ETF, name="科创50ETF")]
@@ -1202,7 +1202,7 @@ def test_etf_special_limits_timeout_raises_timeout_instead_of_swallowing() -> No
         plugin.close()
 
 
-def test_facts_many_reads_general_blocks_skips_indices_and_merges_industry() -> None:
+def test_facts_reads_general_blocks_skips_indices_and_merges_industry() -> None:
     client = sdk()
     client.f10.stock_industry_rank.return_value = Row(ok=True, tables=[Row(rows=[{"hy_name": "银行"}])])
     seen_targets: list[tuple[Security, ...]] = []

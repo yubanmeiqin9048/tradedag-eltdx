@@ -90,7 +90,7 @@ def test_each_quote_batch_records_its_own_receipt_timestamp_without_restamping()
         plugin.close()
 
 
-def test_quote_many_reads_limits_only_when_requested_and_attaches_directory_failure() -> None:
+def test_quotes_reads_limits_only_when_requested_and_attaches_directory_failure() -> None:
     client = sdk()
     plugin, cap = open_capability(Clock(), client)
     try:
@@ -120,7 +120,7 @@ def test_quote_many_reads_limits_only_when_requested_and_attaches_directory_fail
         broken_plugin.close()
 
 
-def test_facts_many_chunks_finance_at_80_and_only_fetches_requested_dependencies() -> None:
+def test_facts_chunks_finance_at_80_and_only_fetches_requested_dependencies() -> None:
     clock, client = Clock(), sdk()
     plugin, cap = open_capability(clock, client)
     try:

@@ -1155,7 +1155,7 @@ def test_intraday_bars_handles_midday_1300_alias_and_skips_1m_for_old_dates() ->
         plugin.close()
 
 
-def test_intraday_bars_many_recent_matches_single_for_all_fields() -> None:
+def test_intraday_bars_recent_matches_single_for_all_fields() -> None:
     other = Security("SH", "600000")
     client = sdk()
 
@@ -1239,7 +1239,7 @@ def test_intraday_bars_many_recent_matches_single_for_all_fields() -> None:
         plugin.close()
 
 
-def test_intraday_bars_many_falls_back_to_minutes_history_for_old_dates_and_missing_members() -> None:
+def test_intraday_bars_falls_back_to_minutes_history_for_old_dates_and_missing_members() -> None:
     other = Security("SZ", "000002")
     missing = Security("SZ", "000003")
     client = sdk()
@@ -1281,7 +1281,7 @@ def test_intraday_bars_many_falls_back_to_minutes_history_for_old_dates_and_miss
         plugin.close()
 
 
-def test_intraday_bars_many_stops_early_on_exhausted_window_and_falls_back_to_minutes_history() -> None:
+def test_intraday_bars_stops_early_on_exhausted_window_and_falls_back_to_minutes_history() -> None:
     target_day = START.date() - timedelta(days=90)
     bar_day = START.date() + timedelta(days=1)
     client = sdk()
@@ -1337,7 +1337,7 @@ def test_intraday_bars_many_stops_early_on_exhausted_window_and_falls_back_to_mi
         plugin.close()
 
 
-def test_intraday_bars_many_isolates_directory_invalid_and_duplicate_1m_bar() -> None:
+def test_intraday_bars_isolates_directory_invalid_and_duplicate_1m_bar() -> None:
     other = Security("SH", "600000")
     target_day = date(2026, 11, 19)
     prev_day = date(2026, 11, 18)
@@ -1405,7 +1405,7 @@ def test_intraday_bars_many_isolates_directory_invalid_and_duplicate_1m_bar() ->
         plugin.close()
 
 
-def test_intraday_bars_many_single_fallback_passes_scalar_str() -> None:
+def test_intraday_bars_single_fallback_passes_scalar_str() -> None:
     other = Security("SH", "600000")
     target_day = date(2026, 11, 19)
     prev_day = date(2026, 11, 18)

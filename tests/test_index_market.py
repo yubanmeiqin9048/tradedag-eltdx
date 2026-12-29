@@ -53,7 +53,7 @@ def test_index_quote_skips_depth_and_limit_derivation(index_sec: Security) -> No
         plugin.close()
 
 
-def test_quote_many_supports_mixed_ordinary_stocks_and_indices() -> None:
+def test_quotes_supports_mixed_ordinary_stocks_and_indices() -> None:
     client = sdk()
     client.quotes.get_snapshots.side_effect = lambda codes, **_kw: [
         _snapshot(STOCK, last=10.5, prev=10.0),
@@ -116,7 +116,7 @@ def test_index_history_reads_bars_cleanly() -> None:
         plugin.close()
 
 
-def test_index_facts_many_skips_finance_and_returns_name() -> None:
+def test_index_facts_skips_finance_and_returns_name() -> None:
     client = sdk()
     client.codes.list.return_value = [SimpleNamespace(exchange="sh", code="000300", name="沪深300", category="index")]
     plugin, cap = open_capability(Clock(), client)

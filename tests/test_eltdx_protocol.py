@@ -785,7 +785,7 @@ def test_eltdx_sdk_exceptions_map_to_timeout_read_failed_and_field_problems(capl
         plugin.close()
 
 
-def test_quote_many_batches_money_flow_daily_for_multiple_securities() -> None:
+def test_quotes_batches_money_flow_daily_for_multiple_securities() -> None:
     other = Security("SH", "600000")
     stale = Security("SZ", "000002")
     missing = Security("SZ", "000003")
