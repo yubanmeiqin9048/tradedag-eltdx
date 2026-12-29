@@ -16,8 +16,10 @@ import pytest
 from helpers import END, START, STOCK, Clock, bar, record, sdk
 from tradedag_sdk import (
     FRAMEWORK_VERSION,
+    History,
     InputSpec,
     PluginContext,
+    Quote,
     SystemClock,
     check_plugin,
     load_plugin,
@@ -91,7 +93,7 @@ def test_plugin_metadata_and_config_validation() -> None:
 
         assert manifest.plugin_id == "eltdx"
         assert manifest.name == "Eltdx 行情与选股"
-        assert manifest.version == "4.0.1"
+        assert manifest.version == "5.0.0"
         assert manifest.framework_version == FRAMEWORK_VERSION == 3
         assert manifest.requires_python == ">=3.14"
         assert dict(manifest.capabilities) == CAPABILITY_VERSIONS
@@ -302,8 +304,9 @@ def test_combined_market_and_sources_reload_isolates_instances_and_drains_old_sl
             assert isinstance(old_market, MarketCapability)
             assert isinstance(old_sources, SourcesCapability)
 
-            old_quote = old_market.quote(STOCK, END)
-            old_history = old_market.history(STOCK, InputSpec("day", "none", False, 1), START, END)
+            old_quote = old_market.quotes((STOCK,), END, fields=("book", "upper_limit", "lower_limit"))[STOCK]
+            old_history = old_market.histories((STOCK,), InputSpec("day", "none", False, 1), START, END)[STOCK]
+            assert isinstance(old_quote, Quote) and isinstance(old_history, History)
             old_all = old_sources.read("all_a_shares", START.date(), START, END)
             old_board = old_sources.read("board:880472", START.date(), START, END)
             assert (old_quote.security.name, old_quote.last, old_quote.stamp.source) == (
@@ -328,7 +331,9 @@ def test_combined_market_and_sources_reload_isolates_instances_and_drains_old_sl
             new_plugin: Any = None
             new_client: Mock | None = None
             with ThreadPoolExecutor(max_workers=2) as executor:
-                reader = executor.submit(old_market.quote, STOCK, END)
+                reader = executor.submit(
+                    old_market.quotes, (STOCK,), END, fields=("book", "upper_limit", "lower_limit")
+                )
                 closer: Future[None] | None = None
                 try:
                     assert entered.wait(2)
@@ -358,8 +363,9 @@ def test_combined_market_and_sources_reload_isolates_instances_and_drains_old_sl
                     )
                     assert new_sources.read("board:880472", START.date(), START, END).status == "failed"
 
-                    new_quote = new_market.quote(STOCK, END)
-                    new_history = new_market.history(STOCK, InputSpec("day", "none", False, 1), START, END)
+                    new_quote = new_market.quotes((STOCK,), END, fields=("book", "upper_limit", "lower_limit"))[STOCK]
+                    new_history = new_market.histories((STOCK,), InputSpec("day", "none", False, 1), START, END)[STOCK]
+                    assert isinstance(new_quote, Quote) and isinstance(new_history, History)
                     new_all = new_sources.read("all_a_shares", START.date(), START, END)
                     new_board = new_sources.read("board:880515", START.date(), START, END)
                     assert (new_quote.security.name, new_quote.last, new_quote.stamp.source) == (
@@ -378,7 +384,8 @@ def test_combined_market_and_sources_reload_isolates_instances_and_drains_old_sl
                     release.set()
                     if new_plugin is not None:
                         new_plugin.close()
-                assert reader.result(timeout=2).last == Decimal("9.1")
+                late_quote = reader.result(timeout=2)[STOCK]
+                assert isinstance(late_quote, Quote) and late_quote.last == Decimal("9.1")
                 assert closer is not None
                 closer.result(timeout=2)
 

@@ -1,11 +1,12 @@
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace as Row
 from typing import Any, Literal
 from unittest.mock import Mock
 
 import pytest
 from helpers import START, STOCK, Clock, bar, open_capability, record
-from tradedag_sdk import InputSpec, Rejected
+from tradedag_sdk import History, InputSpec, Problem, Rejected, Security
 
 
 def _setup(
@@ -39,7 +40,10 @@ def _setup(
     spec = InputSpec(period, adjustment, in_progress, count)
 
     def read() -> Any:
-        return cap.history(STOCK, spec, clock.at, clock.at + timedelta(minutes=1))
+        entry = cap.histories((STOCK,), spec, clock.at, clock.at + timedelta(minutes=1))[STOCK]
+        if isinstance(entry, Problem):
+            raise Rejected(entry)
+        return entry
 
     return clock, client, bars, calls, read, plugin
 
@@ -202,5 +206,62 @@ def test_midday_break_normalizes_trailing_1300_morning_close_bar(
         with pytest.raises(Rejected) as historical_1300:
             read()
         assert historical_1300.value.problem.code == "read_failed"
+    finally:
+        plugin.close()
+
+
+def test_histories_batches_members_isolates_history_short_and_preserves_midday_alias() -> None:
+    other = Security("SH", "600000")
+    short_stock = Security("SZ", "000002")
+    clock = Clock(START.replace(hour=11, minute=56))
+    morning_close = clock.at.replace(hour=11, minute=30)
+    prev_end = morning_close - timedelta(minutes=5)
+    midday_alias = clock.at.replace(hour=13, minute=0)
+    series = {
+        "sz000001": [bar(prev_end, close=10.1), bar(midday_alias, close=10.2)],
+        "sh600000": [bar(prev_end, close=20.1), bar(morning_close, close=20.5)],
+        "sz000002": [],
+    }
+    calls: list[tuple[str | list[str], int, int, str]] = []
+
+    def batch_bars(
+        code: str | list[str],
+        *,
+        period: str,
+        adjust: str,
+        start: int,
+        count: int,
+        all_pages: bool,
+        bar_time: str,
+    ) -> Any:
+        calls.append((code, start, count, adjust))
+        assert isinstance(code, list)
+        assert (period, all_pages, bar_time) == ("5m", False, "start")
+        return {
+            item: Row(
+                exchange=item[:2],
+                code=item[2:],
+                market_id=int(item.startswith("sh")),
+                bars=series[item] if start == 0 else [],
+            )
+            for item in code
+        }
+
+    client = Mock()
+    client.bars.get.side_effect = batch_bars
+    plugin, cap = open_capability(clock, client)
+    try:
+        spec = InputSpec("5m", "none", False, 2)
+        out = cap.histories((STOCK, other, short_stock), spec, clock.at, clock.at + timedelta(minutes=1))
+        assert calls == [(["sz000001", "sh600000", "sz000002"], 0, 2, "none")]
+        stock_hist = out[STOCK]
+        other_hist = out[other]
+        short_entry = out[short_stock]
+        assert isinstance(stock_hist, History)
+        assert stock_hist.bars[-1].end == morning_close and stock_hist.bars[-1].close == Decimal("10.2")
+        assert isinstance(other_hist, History)
+        assert other_hist.bars[-1].close == Decimal("20.5")
+        assert isinstance(short_entry, Problem)
+        assert short_entry.code == "history_short" and short_entry.subject == short_stock
     finally:
         plugin.close()

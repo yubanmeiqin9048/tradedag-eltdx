@@ -4,7 +4,7 @@ from types import SimpleNamespace as Row
 
 import pytest
 from helpers import END, START, STOCK, Clock, bar, open_capability, record, sdk
-from tradedag_sdk import Rejected, Security
+from tradedag_sdk import Quote, Rejected, Security
 
 SESSIONS = tuple(date(2026, 11, n) for n in (11, 12, 13, 16, 17, 18, 19))
 DAY = SESSIONS[-1]
@@ -33,7 +33,9 @@ def test_closed_day_compares_unadjusted_cents_without_inventing_event_details(cl
         assert event.status == expected and event.broken_count is event.seal_amount is None
         (basis,) = result.stamp.limit_basis
         assert basis.trading_date == DAY and basis.previous_date == SESSIONS[-2]
-        assert basis.upper_limit == cap.quote(STOCK, END).upper_limit == Decimal("11.00")
+        quoted = cap.quotes((STOCK,), END, fields=("book", "upper_limit", "lower_limit"))[STOCK]
+        assert isinstance(quoted, Quote)
+        assert basis.upper_limit == quoted.upper_limit == Decimal("11.00")
         assert basis.reference == 10 and basis.ratio_pct == 10 and not basis.adjusted
         assert client.bars.get.call_args.kwargs["adjust"] == "none"
     finally:

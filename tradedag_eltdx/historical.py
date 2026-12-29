@@ -8,6 +8,7 @@ from threading import Lock
 from typing import Any
 
 from tradedag_sdk import (
+    Bar,
     CapitalChanges,
     CorporateAction,
     HistoricalDailyBar,
@@ -19,6 +20,8 @@ from tradedag_sdk import (
     HistoricalTrades,
     HistoricalTradeSide,
     HistoricalTradeTick,
+    History,
+    InputSpec,
     Problem,
     Rejected,
     Security,
@@ -68,6 +71,7 @@ _MONEY_FLOW_DATE_KEY = "N001"
 _MONEY_FLOW_CODE_KEY = "N002"
 _MONEY_FLOW_MAIN_NET_KEY = "N004"
 _HISTORICAL_ENTITY_CACHE_MAX_ENTRIES = 4096
+_MEMBER_REJECT_CODES = frozenset({"read_failed", "missing_input", "history_short", "unsupported"})
 
 
 class HistoricalEntityCache:
@@ -131,6 +135,25 @@ class DirectoryInvalid(Exception):
 
 def indexed_records(records: Any) -> dict[Security, Any]:
     return {Security(raw.exchange.upper(), raw.code): raw for raw in records}
+
+
+def make_bar(raw: Any, start: datetime, end: datetime, complete: bool) -> Bar:
+    """
+    将上游 K 线记录转换为标准 `Bar`（手数乘以 100 换算为股/份，价格为零视为缺失）。
+    """
+    opening, high, low, close = (number(getattr(raw, k, None), price=True) for k in ("open", "high", "low", "close"))
+    lots = number(getattr(raw, "volume_lots", None))
+    return Bar(
+        start,
+        end,
+        complete,
+        opening,
+        high,
+        low,
+        close,
+        lots * 100 if lots is not None else None,
+        number(getattr(raw, "amount", None)),
+    )
 
 
 def block_full_code(block: Any) -> str | None:
@@ -544,142 +567,6 @@ def _accumulate_1m_page(
     acc.next_offset += len(bars_raw)
 
 
-def _intraday_from_1m_bars(
-    client: Any,
-    *,
-    ident: Security,
-    code: str,
-    trading_date: date,
-    now_bj: datetime,
-    tick: Decimal,
-    index_mode: bool,
-    stamp_factory: Callable[[], Stamp],
-    budget: Budget,
-) -> HistoricalIntraday | None:
-    acc = _OneMinuteAccumulator(trading_date, [], set())
-    for _ in range(_ONE_MINUTE_MAX_PAGES):
-        page = budget.read(
-            lambda start=acc.next_offset: client.bars.get(
-                code,
-                period="1m",
-                adjust="none",
-                start=start,
-                count=_KLINE_PAGE_SIZE,
-                all_pages=False,
-                bar_time="start",
-            )
-        )
-        check_identity(page, ident)
-        if not page.bars:
-            break
-        _accumulate_1m_page(acc, page, ident=ident, now_bj=now_bj, tick=tick, index_mode=index_mode)
-        if acc.seen_older or acc.exhausted_window:
-            break
-    return acc.build(ident, stamp_factory)
-
-
-def _intraday_from_minutes_series(
-    series: Any,
-    *,
-    ident: Security,
-    trading_date: date,
-    tick: Decimal,
-    index_mode: bool,
-    stamp_factory: Callable[[], Stamp],
-) -> HistoricalIntraday:
-    if series is None:
-        raise Rejected(Problem("read_failed", "历史分时响应为空。", subject=ident))
-    check_identity(series, ident)
-    series_day = parse_date_value(getattr(series, "trading_date", None))
-    if series_day != trading_date:
-        raise Rejected(Problem("read_failed", "历史分时返回交易日与请求日期不符。", subject=ident))
-    prev_close = parse_positive_decimal(getattr(series, "prev_close", None), tick)
-    raw_open = parse_positive_decimal(getattr(series, "open_price", None), tick)
-    points = getattr(series, "points", ())
-    if not points:
-        return HistoricalIntraday(ident, trading_date, stamp_factory(), "tick_series", prev_close, None, ())
-    if not index_mode:
-        volumes = [getattr(point, "volume", None) for point in points]
-        for volume in volumes:
-            if volume is not None and (type(volume) is not int or volume < 0):
-                raise ValueError("历史分时成交量格式无效。")
-        non_null_volumes = [volume for volume in volumes if volume is not None]
-        if non_null_volumes and all(volume == 0 for volume in non_null_volumes):
-            return HistoricalIntraday(ident, trading_date, stamp_factory(), "tick_series", prev_close, None, ())
-
-    bars: list[HistoricalMinuteBar] = []
-    seen_starts: set[datetime] = set()
-    for point in points:
-        start, end = _minute_point_interval(point, trading_date)
-        if start in seen_starts:
-            raise ValueError("历史分时点位时间重复。")
-        seen_starts.add(start)
-        price = _milli_price(getattr(point, "price_milli", None), getattr(point, "price", None), tick)
-        if price is None:
-            continue
-        if index_mode:
-            volume_shares: Decimal | None = None
-            amount: Decimal | None = None
-        else:
-            raw_vol = getattr(point, "volume", None)
-            if raw_vol is None:
-                volume_shares = None
-                amount = None
-            else:
-                volume_shares = Decimal(raw_vol) * 100
-                amount = quantize(price * volume_shares, CENT)
-        bars.append(HistoricalMinuteBar(start, end, price, price, price, price, volume_shares, amount))
-    bars.sort(key=lambda item: item.start)
-    if not bars:
-        return HistoricalIntraday(ident, trading_date, stamp_factory(), "tick_series", prev_close, None, ())
-    return HistoricalIntraday(
-        ident,
-        trading_date,
-        stamp_factory(),
-        "tick_series",
-        prev_close,
-        raw_open,
-        tuple(bars),
-    )
-
-
-def read_intraday_bars(
-    client: Any,
-    *,
-    security: Security,
-    code: str,
-    trading_date: date,
-    now_bj: datetime,
-    stamp_factory: Callable[[], Stamp],
-    budget: Budget,
-) -> HistoricalIntraday:
-    tick = price_tick(security)
-    index_mode = is_index_security(security)
-    if (now_bj.date() - trading_date).days <= _ONE_MINUTE_WINDOW_CALENDAR_DAYS:
-        recent = _intraday_from_1m_bars(
-            client,
-            ident=security,
-            code=code,
-            trading_date=trading_date,
-            now_bj=now_bj,
-            tick=tick,
-            index_mode=index_mode,
-            stamp_factory=stamp_factory,
-            budget=budget,
-        )
-        if recent is not None:
-            return recent
-    series = budget.read(lambda: client.minutes.history(code, trading_date))
-    return _intraday_from_minutes_series(
-        series,
-        ident=security,
-        trading_date=trading_date,
-        tick=tick,
-        index_mode=index_mode,
-        stamp_factory=stamp_factory,
-    )
-
-
 def _batch_pages_map(raw: Any, securities: tuple[Security, ...]) -> dict[Security, Any]:
     if not isinstance(raw, dict):
         return {}
@@ -692,6 +579,62 @@ def _batch_pages_map(raw: Any, securities: tuple[Security, ...]) -> dict[Securit
     return mapped
 
 
+def _fetch_bars_chunk(
+    client: Any,
+    chunk: tuple[Security, ...],
+    *,
+    period: str,
+    adjust: str,
+    offset: int,
+    count: int,
+    budget: Budget,
+    stamps: dict[Security, Stamp] | None = None,
+    stamp_factory: Callable[[], Stamp] | None = None,
+) -> dict[Security, Any]:
+    codes = [f"{sec.market.lower()}{sec.code}" for sec in chunk]
+    target: str | list[str] = codes[0] if len(chunk) == 1 else codes
+    raw = budget.read(
+        lambda: client.bars.get(
+            target,
+            period=period,
+            adjust=adjust,
+            start=offset,
+            count=count,
+            all_pages=False,
+            bar_time="start",
+        )
+    )
+    if stamps is not None and stamp_factory is not None:
+        received = stamp_factory()
+        for sec in chunk:
+            stamps[sec] = received
+    if len(chunk) == 1:
+        return {chunk[0]: raw} if raw is not None else {}
+    return _batch_pages_map(raw, chunk)
+
+
+def _fetch_delisted_bars_chunk(
+    client: Any,
+    chunk: tuple[Security, ...],
+    *,
+    offset: int,
+    budget: Budget,
+) -> dict[Security, Any]:
+    codes = [symbol(sec) for sec in chunk]
+    target: str | list[str] = codes[0] if len(chunk) == 1 else codes
+    raw = budget.read(
+        lambda: client.delisted_bars.get(
+            target,
+            period="day",
+            start=offset,
+            count=_KLINE_PAGE_SIZE,
+        )
+    )
+    if len(chunk) == 1:
+        return {chunk[0]: raw} if raw is not None else {}
+    return _batch_pages_map(raw, chunk)
+
+
 def _fetch_intraday_chunk_pages(
     client: Any,
     chunk: tuple[Security, ...],
@@ -701,22 +644,19 @@ def _fetch_intraday_chunk_pages(
     use_minutes: bool,
     budget: Budget,
 ) -> dict[Security, Any]:
+    if not use_minutes:
+        return _fetch_bars_chunk(
+            client,
+            chunk,
+            period="1m",
+            adjust="none",
+            offset=offset,
+            count=_KLINE_PAGE_SIZE,
+            budget=budget,
+        )
     codes = [f"{sec.market.lower()}{sec.code}" for sec in chunk]
     target: str | list[str] = codes[0] if len(chunk) == 1 else codes
-    if use_minutes:
-        raw = budget.read(lambda: client.minutes.history(target, trading_date))
-    else:
-        raw = budget.read(
-            lambda: client.bars.get(
-                target,
-                period="1m",
-                adjust="none",
-                start=offset,
-                count=_KLINE_PAGE_SIZE,
-                all_pages=False,
-                bar_time="start",
-            )
-        )
+    raw = budget.read(lambda: client.minutes.history(target, trading_date))
     if len(chunk) == 1:
         return {chunk[0]: raw} if raw is not None else {}
     return _batch_pages_map(raw, chunk)
@@ -803,7 +743,7 @@ def _read_intraday_1m_batches(
                     continue
                 next_pending.append(sec)
             except Rejected as exc:
-                if exc.problem.code not in ("read_failed", "missing_input", "history_short", "unsupported"):
+                if exc.problem.code not in _MEMBER_REJECT_CODES:
                     raise
                 failed[sec] = replace(exc.problem, subject=exc.problem.subject or sec)
             except transport_errors:
@@ -866,7 +806,72 @@ def _read_intraday_minutes_batches(
     return resolved, failed
 
 
-def read_intraday_bars_many(
+def _intraday_from_minutes_series(
+    series: Any,
+    *,
+    ident: Security,
+    trading_date: date,
+    tick: Decimal,
+    index_mode: bool,
+    stamp_factory: Callable[[], Stamp],
+) -> HistoricalIntraday:
+    if series is None:
+        raise Rejected(Problem("read_failed", "历史分时响应为空。", subject=ident))
+    check_identity(series, ident)
+    series_day = parse_date_value(getattr(series, "trading_date", None))
+    if series_day != trading_date:
+        raise Rejected(Problem("read_failed", "历史分时返回交易日与请求日期不符。", subject=ident))
+    prev_close = parse_positive_decimal(getattr(series, "prev_close", None), tick)
+    raw_open = parse_positive_decimal(getattr(series, "open_price", None), tick)
+    points = getattr(series, "points", ())
+    if not points:
+        return HistoricalIntraday(ident, trading_date, stamp_factory(), "tick_series", prev_close, None, ())
+    if not index_mode:
+        volumes = [getattr(point, "volume", None) for point in points]
+        for volume in volumes:
+            if volume is not None and (type(volume) is not int or volume < 0):
+                raise ValueError("历史分时成交量格式无效。")
+        non_null_volumes = [volume for volume in volumes if volume is not None]
+        if non_null_volumes and all(volume == 0 for volume in non_null_volumes):
+            return HistoricalIntraday(ident, trading_date, stamp_factory(), "tick_series", prev_close, None, ())
+
+    bars: list[HistoricalMinuteBar] = []
+    seen_starts: set[datetime] = set()
+    for point in points:
+        start, end = _minute_point_interval(point, trading_date)
+        if start in seen_starts:
+            raise ValueError("历史分时点位时间重复。")
+        seen_starts.add(start)
+        price = _milli_price(getattr(point, "price_milli", None), getattr(point, "price", None), tick)
+        if price is None:
+            continue
+        if index_mode:
+            volume_shares: Decimal | None = None
+            amount: Decimal | None = None
+        else:
+            raw_vol = getattr(point, "volume", None)
+            if raw_vol is None:
+                volume_shares = None
+                amount = None
+            else:
+                volume_shares = Decimal(raw_vol) * 100
+                amount = quantize(price * volume_shares, CENT)
+        bars.append(HistoricalMinuteBar(start, end, price, price, price, price, volume_shares, amount))
+    bars.sort(key=lambda item: item.start)
+    if not bars:
+        return HistoricalIntraday(ident, trading_date, stamp_factory(), "tick_series", prev_close, None, ())
+    return HistoricalIntraday(
+        ident,
+        trading_date,
+        stamp_factory(),
+        "tick_series",
+        prev_close,
+        raw_open,
+        tuple(bars),
+    )
+
+
+def read_intraday_bars(
     client: Any,
     *,
     securities: tuple[Security, ...],
@@ -877,6 +882,9 @@ def read_intraday_bars_many(
     transport_errors: tuple[type[BaseException], ...],
     soft_errors: tuple[type[BaseException], ...],
 ) -> dict[Security, HistoricalIntraday | Problem]:
+    """
+    批量读取指定交易日的升序 1 分钟历史序列，单元素调用传标量，成员级故障以 `Problem` 隔离。
+    """
     if (now_bj.date() - trading_date).days > _ONE_MINUTE_WINDOW_CALENDAR_DAYS:
         resolved, failed = _read_intraday_minutes_batches(
             client,
@@ -925,141 +933,327 @@ def read_intraday_bars_many(
     return result
 
 
-def _read_delisted_daily_bars(
-    client: Any,
+def _consume_daily_bars_page(
+    page: Any,
+    collected: dict[date, HistoricalDailyBar],
     *,
-    ident: Security,
+    security: Security,
     start_date: date,
     end_date: date,
     tick: Decimal,
+    index_mode: bool,
+    duplicate_message: str,
+) -> bool:
+    for raw in reversed(page.bars):
+        day = _bar_date(raw)
+        if day < start_date:
+            return True
+        if day <= end_date:
+            if day in collected:
+                raise Rejected(Problem("read_failed", duplicate_message, subject=security))
+            collected[day] = _historical_daily_bar(raw, day, tick, index_mode=index_mode)
+    return False
+
+
+def _read_delisted_daily_bars_batch(
+    client: Any,
+    securities: tuple[Security, ...],
+    *,
+    start_date: date,
+    end_date: date,
+    stamp_factory: Callable[[], Stamp],
     budget: Budget,
     transport_errors: tuple[type[BaseException], ...],
     soft_errors: tuple[type[BaseException], ...],
-) -> tuple[dict[date, HistoricalDailyBar], bool]:
-    collected: dict[date, HistoricalDailyBar] = {}
-    delisted = False
-    offset = 0
+) -> dict[Security, HistoricalDailyBars | Problem]:
+    collected: dict[Security, dict[date, HistoricalDailyBar]] = {sec: {} for sec in securities}
+    delisted: dict[Security, bool] = dict.fromkeys(securities, False)
+    offsets: dict[Security, int] = dict.fromkeys(securities, 0)
+    result: dict[Security, HistoricalDailyBars | Problem] = {}
+    pending = list(securities)
     for _ in range(_DAILY_MAX_PAGES):
-        try:
-            page = budget.read(
-                lambda start=offset: client.delisted_bars.get(
-                    ident.code,
-                    period="day",
-                    start=start,
-                    count=_KLINE_PAGE_SIZE,
+        if not pending:
+            break
+        grouped: dict[int, list[Security]] = {}
+        for sec in pending:
+            grouped.setdefault(offsets[sec], []).append(sec)
+        pages: dict[Security, Any] = {}
+        for offset, group in grouped.items():
+            pages.update(
+                _read_chunked_with_soft_fallback(
+                    tuple(group),
+                    lambda chunk, offset=offset: _fetch_delisted_bars_chunk(
+                        client, chunk, offset=offset, budget=budget
+                    ),
+                    budget=budget,
+                    transport_errors=transport_errors,
+                    soft_errors=soft_errors,
                 )
             )
-            if page is None:
-                break
-            check_identity(page, ident)
-        except (Rejected, *transport_errors):
-            raise
-        except soft_errors:
+        next_pending: list[Security] = []
+        for sec in pending:
             budget.remaining()
-            if not delisted:
-                return {}, False
-            raise
-        if not page.bars:
-            break
-        delisted = True
-        reached_before_start = False
-        for raw in reversed(page.bars):
-            day = _bar_date(raw)
-            if day < start_date:
-                reached_before_start = True
-                break
-            if day <= end_date:
-                if day in collected:
-                    raise Rejected(Problem("read_failed", "退市历史日线日期重复。", subject=ident))
-                collected[day] = _historical_daily_bar(raw, day, tick, index_mode=False)
-        if reached_before_start:
-            break
-        offset += len(page.bars)
-    else:
-        raise Rejected(Problem("read_failed", "退市历史日线分页超出上限。", subject=ident))
-    return collected, delisted
+            page = pages.get(sec)
+            if page is None:
+                if not delisted[sec]:
+                    result[sec] = HistoricalDailyBars(sec, start_date, end_date, stamp_factory(), (), delisted=False)
+                else:
+                    result[sec] = Problem("read_failed", "退市历史日线读取失败。", subject=sec)
+                continue
+            try:
+                check_identity(page, sec)
+                if not page.bars:
+                    ordered = tuple(collected[sec][day] for day in sorted(collected[sec]))
+                    result[sec] = HistoricalDailyBars(
+                        sec, start_date, end_date, stamp_factory(), ordered, delisted=delisted[sec]
+                    )
+                    continue
+                delisted[sec] = True
+                reached_before_start = _consume_daily_bars_page(
+                    page,
+                    collected[sec],
+                    security=sec,
+                    start_date=start_date,
+                    end_date=end_date,
+                    tick=price_tick(sec),
+                    index_mode=False,
+                    duplicate_message="退市历史日线日期重复。",
+                )
+                if reached_before_start:
+                    ordered = tuple(collected[sec][day] for day in sorted(collected[sec]))
+                    result[sec] = HistoricalDailyBars(
+                        sec, start_date, end_date, stamp_factory(), ordered, delisted=True
+                    )
+                    continue
+                offsets[sec] += len(page.bars)
+                next_pending.append(sec)
+            except Rejected as exc:
+                if exc.problem.code not in _MEMBER_REJECT_CODES:
+                    raise
+                result[sec] = replace(exc.problem, subject=exc.problem.subject or sec)
+            except transport_errors:
+                raise
+            except soft_errors:
+                result[sec] = Problem("read_failed", "退市历史日线解析失败。", subject=sec)
+        pending = next_pending
+    for sec in pending:
+        result[sec] = Problem("read_failed", "退市历史日线分页超出上限。", subject=sec)
+    return result
 
 
 def read_daily_bars_range(
     client: Any,
     *,
-    security: Security,
-    code: str,
+    securities: tuple[Security, ...],
     start_date: date,
     end_date: date,
     stamp_factory: Callable[[], Stamp],
     budget: Budget,
     transport_errors: tuple[type[BaseException], ...],
     soft_errors: tuple[type[BaseException], ...],
-) -> HistoricalDailyBars:
-    tick = price_tick(security)
-    index_mode = is_index_security(security)
-    collected: dict[date, HistoricalDailyBar] = {}
-    offset = 0
-    total_fetched = 0
+) -> dict[Security, HistoricalDailyBars | Problem]:
+    """
+    批量分页读取 `[start_date, end_date]` 闭区间不复权历史日线；无在市日线的普通 A 股批量回退退市历史日线。
+    """
+    collected: dict[Security, dict[date, HistoricalDailyBar]] = {sec: {} for sec in securities}
+    total_fetched: dict[Security, int] = dict.fromkeys(securities, 0)
+    offsets: dict[Security, int] = dict.fromkeys(securities, 0)
+    result: dict[Security, HistoricalDailyBars | Problem] = {}
+    delisted_candidates: list[Security] = []
+    pending = list(securities)
     for _ in range(_DAILY_MAX_PAGES):
-        page = budget.read(
-            lambda start=offset: client.bars.get(
-                code,
-                period="day",
-                adjust="none",
-                start=start,
-                count=_KLINE_PAGE_SIZE,
-                all_pages=False,
-                bar_time="start",
+        if not pending:
+            break
+        grouped: dict[int, list[Security]] = {}
+        for sec in pending:
+            grouped.setdefault(offsets[sec], []).append(sec)
+        pages: dict[Security, Any] = {}
+        for offset, group in grouped.items():
+            pages.update(
+                _read_chunked_with_soft_fallback(
+                    tuple(group),
+                    lambda chunk, offset=offset: _fetch_bars_chunk(
+                        client,
+                        chunk,
+                        period="day",
+                        adjust="none",
+                        offset=offset,
+                        count=_KLINE_PAGE_SIZE,
+                        budget=budget,
+                    ),
+                    budget=budget,
+                    transport_errors=transport_errors,
+                    soft_errors=soft_errors,
+                )
+            )
+        next_pending: list[Security] = []
+        for sec in pending:
+            budget.remaining()
+            page = pages.get(sec)
+            if page is None:
+                result[sec] = Problem("read_failed", "历史日线读取失败。", subject=sec)
+                continue
+            try:
+                check_identity(page, sec)
+                if not page.bars:
+                    if not collected[sec] and total_fetched[sec] == 0 and is_ordinary_stock(sec):
+                        delisted_candidates.append(sec)
+                    else:
+                        ordered = tuple(collected[sec][day] for day in sorted(collected[sec]))
+                        result[sec] = HistoricalDailyBars(
+                            sec, start_date, end_date, stamp_factory(), ordered, delisted=False
+                        )
+                    continue
+                total_fetched[sec] += len(page.bars)
+                reached_before_start = _consume_daily_bars_page(
+                    page,
+                    collected[sec],
+                    security=sec,
+                    start_date=start_date,
+                    end_date=end_date,
+                    tick=price_tick(sec),
+                    index_mode=is_index_security(sec),
+                    duplicate_message="历史日线日期重复。",
+                )
+                if reached_before_start:
+                    ordered = tuple(collected[sec][day] for day in sorted(collected[sec]))
+                    result[sec] = HistoricalDailyBars(
+                        sec, start_date, end_date, stamp_factory(), ordered, delisted=False
+                    )
+                    continue
+                offsets[sec] += len(page.bars)
+                next_pending.append(sec)
+            except Rejected as exc:
+                if exc.problem.code not in _MEMBER_REJECT_CODES:
+                    raise
+                result[sec] = replace(exc.problem, subject=exc.problem.subject or sec)
+            except transport_errors:
+                raise
+            except soft_errors:
+                result[sec] = Problem("read_failed", "历史日线解析失败。", subject=sec)
+        pending = next_pending
+    for sec in pending:
+        result[sec] = Problem("read_failed", "历史日线分页超出上限。", subject=sec)
+    if delisted_candidates:
+        result.update(
+            _read_delisted_daily_bars_batch(
+                client,
+                tuple(delisted_candidates),
+                start_date=start_date,
+                end_date=end_date,
+                stamp_factory=stamp_factory,
+                budget=budget,
+                transport_errors=transport_errors,
+                soft_errors=soft_errors,
             )
         )
-        check_identity(page, security)
-        if not page.bars:
-            break
-        total_fetched += len(page.bars)
-        reached_before_start = False
-        for raw in reversed(page.bars):
-            day = _bar_date(raw)
-            if day < start_date:
-                reached_before_start = True
-                break
-            if day <= end_date:
-                if day in collected:
-                    raise Rejected(Problem("read_failed", "历史日线日期重复。", subject=security))
-                collected[day] = _historical_daily_bar(raw, day, tick, index_mode=index_mode)
-        if reached_before_start:
-            break
-        offset += len(page.bars)
-    else:
-        raise Rejected(Problem("read_failed", "历史日线分页超出上限。", subject=security))
-
-    delisted = False
-    if not collected and total_fetched == 0 and is_ordinary_stock(security):
-        collected, delisted = _read_delisted_daily_bars(
-            client,
-            ident=security,
-            start_date=start_date,
-            end_date=end_date,
-            tick=tick,
-            budget=budget,
-            transport_errors=transport_errors,
-            soft_errors=soft_errors,
-        )
-
-    ordered = tuple(collected[day] for day in sorted(collected))
-    return HistoricalDailyBars(security, start_date, end_date, stamp_factory(), ordered, delisted=delisted)
+    return {sec: result[sec] for sec in securities}
 
 
-def read_capital_changes(
+def read_histories(
     client: Any,
     *,
-    security: Security,
-    code: str,
+    securities: tuple[Security, ...],
+    spec: InputSpec,
+    adjust: str,
+    as_of: datetime,
+    now_fn: Callable[[], datetime],
     stamp_factory: Callable[[], Stamp],
     budget: Budget,
-) -> CapitalChanges:
-    changes = budget.read(lambda: client.corporate.capital_changes(code))
-    if changes is None:
-        raise Rejected(Problem("read_failed", "除权除息响应为空。", subject=security))
-    check_identity(changes, security)
+    transport_errors: tuple[type[BaseException], ...],
+    soft_errors: tuple[type[BaseException], ...],
+) -> dict[Security, History | Problem]:
+    """
+    按 offset 与请求根数分组批量分页读取实际 K 线，保留进行中 K 线首页采集时点，单只不足返回 `history_short`。
+    """
+    as_of_bj = as_of.astimezone(BEIJING)
+    target = spec.window
+    rows: dict[Security, list[Bar]] = {sec: [] for sec in securities}
+    offsets: dict[Security, int] = dict.fromkeys(securities, 0)
+    live_stamps: dict[Security, Stamp] = {}
+    result: dict[Security, History | Problem] = {}
+    pending = list(securities)
+    while pending:
+        grouped: dict[tuple[int, int], list[Security]] = {}
+        for sec in pending:
+            offset = offsets[sec]
+            count = min(_KLINE_PAGE_SIZE, target - len(rows[sec])) if not offset or rows[sec] else _KLINE_PAGE_SIZE
+            grouped.setdefault((offset, count), []).append(sec)
+        pages: dict[Security, Any] = {}
+        group_stamps: dict[Security, Stamp] = {}
+        for (offset, count), group in grouped.items():
+            pages.update(
+                _read_chunked_with_soft_fallback(
+                    tuple(group),
+                    lambda chunk, offset=offset, count=count, stamps=group_stamps: _fetch_bars_chunk(
+                        client,
+                        chunk,
+                        period=spec.period,
+                        adjust=adjust,
+                        offset=offset,
+                        count=count,
+                        budget=budget,
+                        stamps=stamps,
+                        stamp_factory=stamp_factory,
+                    ),
+                    budget=budget,
+                    transport_errors=transport_errors,
+                    soft_errors=soft_errors,
+                )
+            )
+        next_pending: list[Security] = []
+        for sec in pending:
+            budget.remaining()
+            page = pages.get(sec)
+            if page is None:
+                result[sec] = Problem("read_failed", "实际 K 线读取失败。", subject=sec)
+                continue
+            try:
+                check_identity(page, sec)
+                if not page.bars:
+                    result[sec] = Problem("history_short", "实际 K 线根数不足。", subject=sec)
+                    continue
+                received = group_stamps.get(sec) or stamp_factory()
+                page_now_bj = received.received_at.astimezone(BEIJING)
+                offset = offsets[sec]
+                preceded_by_morning_close = offset == 0 and has_preceding_morning_close(page.bars)
+                for idx, raw in enumerate(reversed(page.bars)):
+                    start, end = bar_interval(
+                        raw,
+                        spec.period,
+                        now_bj=page_now_bj,
+                        is_latest=(offset == 0 and idx == 0),
+                        preceded_by_morning_close=preceded_by_morning_close,
+                    )
+                    complete = end <= as_of_bj
+                    if complete or (spec.include_in_progress and start <= as_of_bj < end and now_fn() < end):
+                        if not complete:
+                            live_stamps[sec] = received
+                        rows[sec].append(make_bar(raw, start, end, complete))
+                        if len(rows[sec]) == target:
+                            break
+                offsets[sec] = offset + len(page.bars)
+                if len(rows[sec]) == target:
+                    evidence = live_stamps.get(sec) or stamp_factory()
+                    result[sec] = History(sec, spec, evidence, tuple(reversed(rows[sec])))
+                else:
+                    next_pending.append(sec)
+            except Rejected as exc:
+                if exc.problem.code not in _MEMBER_REJECT_CODES:
+                    raise
+                result[sec] = replace(exc.problem, subject=exc.problem.subject or sec)
+            except transport_errors:
+                raise
+            except soft_errors:
+                result[sec] = Problem("read_failed", "实际 K 线解析失败。", subject=sec)
+        pending = next_pending
+    return {sec: result[sec] for sec in securities}
+
+
+def _parse_capital_change_block(block: Any, security: Security) -> tuple[CorporateAction, ...]:
+    check_identity(block, security)
     actions: list[CorporateAction] = []
-    for row in changes.records:
+    for row in block.records:
         category = getattr(row, "category_raw", None)
         if category == 1:
             check_identity(row, security)
@@ -1088,7 +1282,56 @@ def read_capital_changes(
             )
         )
     actions.sort(key=lambda item: item.ex_date)
-    return CapitalChanges(security, stamp_factory(), tuple(actions))
+    return tuple(actions)
+
+
+def read_capital_changes(
+    client: Any,
+    *,
+    securities: tuple[Security, ...],
+    stamp_factory: Callable[[], Stamp],
+    budget: Budget,
+    transport_errors: tuple[type[BaseException], ...],
+    soft_errors: tuple[type[BaseException], ...],
+) -> dict[Security, CapitalChanges | Problem]:
+    """
+    按每批最多 75 只（单只传标量）批量读取除权除息与股本变动记录；参考指数返回空集合。
+    """
+    result: dict[Security, CapitalChanges | Problem] = {}
+    targets: list[Security] = []
+    for sec in securities:
+        if is_index_security(sec):
+            result[sec] = CapitalChanges(sec, stamp_factory(), ())
+        else:
+            targets.append(sec)
+    if targets:
+        raw_blocks = _read_chunked_with_soft_fallback(
+            tuple(targets),
+            lambda chunk: _fetch_share_changes_chunk(client, chunk, budget),
+            budget=budget,
+            transport_errors=transport_errors,
+            soft_errors=soft_errors,
+            chunk_size=_CAPITAL_CHANGE_BATCH_SIZE,
+        )
+        for sec in targets:
+            budget.remaining()
+            block = raw_blocks.get(sec)
+            if block is None:
+                result[sec] = Problem("read_failed", "除权除息响应为空。", subject=sec)
+                continue
+            try:
+                actions = _parse_capital_change_block(block, sec)
+            except Rejected as exc:
+                if exc.problem.code not in _MEMBER_REJECT_CODES:
+                    raise
+                result[sec] = replace(exc.problem, subject=exc.problem.subject or sec)
+            except transport_errors:
+                raise
+            except soft_errors:
+                result[sec] = Problem("read_failed", "除权除息解析失败。", subject=sec)
+            else:
+                result[sec] = CapitalChanges(sec, stamp_factory(), actions)
+    return {sec: result[sec] for sec in securities}
 
 
 def _trade_kind(time_minutes: int, status_raw: int) -> HistoricalTradeKind:

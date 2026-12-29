@@ -8,7 +8,9 @@ import pytest
 from eltdx.exceptions import EltdxError, ResponseTimeoutError, TransportError
 from helpers import BEIJING, END, START, STOCK, Clock, open_capability, record, sdk
 from tradedag_sdk import (
+    CapitalChanges,
     CorporateAction,
+    HistoricalDailyBars,
     HistoricalIntraday,
     Problem,
     Rejected,
@@ -68,7 +70,8 @@ def test_capital_changes_parses_xdxr_and_share_changes_sorted_by_ex_date() -> No
     )
     plugin, cap = open_capability(Clock(), client)
     try:
-        result = cap.capital_changes(STOCK, END)
+        result = cap.capital_changes((STOCK,), END)[STOCK]
+        assert isinstance(result, CapitalChanges)
         assert result.security == STOCK
         assert result.stamp.source == "eltdx"
         assert result.actions == (
@@ -104,7 +107,8 @@ def test_capital_changes_returns_empty_for_indices_without_upstream_call() -> No
     client = sdk()
     plugin, cap = open_capability(Clock(), client)
     try:
-        result = cap.capital_changes(HS300, END)
+        result = cap.capital_changes((HS300,), END)[HS300]
+        assert isinstance(result, CapitalChanges)
         assert result.security == HS300
         assert result.actions == ()
         client.corporate.capital_changes.assert_not_called()
@@ -134,7 +138,8 @@ def test_capital_changes_supports_etf_and_rejects_identity_or_date_mismatch() ->
     )
     plugin, cap = open_capability(Clock(), client)
     try:
-        result = cap.capital_changes(ETF, END)
+        result = cap.capital_changes((ETF,), END)[ETF]
+        assert isinstance(result, CapitalChanges)
         assert result.security == ETF
         assert result.actions == (CorporateAction(ex_date=date(2024, 12, 20), cash_dividend_per_10=Decimal("0.65")),)
 
@@ -156,9 +161,8 @@ def test_capital_changes_supports_etf_and_rejects_identity_or_date_mismatch() ->
                 )
             ],
         )
-        with pytest.raises(Rejected) as missing_date:
-            cap.capital_changes(ETF, END)
-        assert missing_date.value.problem.code == "read_failed"
+        missing_date = cap.capital_changes((ETF,), END)[ETF]
+        assert isinstance(missing_date, Problem) and missing_date.code == "read_failed"
 
         client.corporate.capital_changes.return_value = Row(
             exchange="sz",
@@ -166,9 +170,8 @@ def test_capital_changes_supports_etf_and_rejects_identity_or_date_mismatch() ->
             market_id=0,
             records=[],
         )
-        with pytest.raises(Rejected) as wrong_id:
-            cap.capital_changes(ETF, END)
-        assert wrong_id.value.problem.code == "read_failed"
+        wrong_id = cap.capital_changes((ETF,), END)[ETF]
+        assert isinstance(wrong_id, Problem) and wrong_id.code == "read_failed"
     finally:
         plugin.close()
 
@@ -237,7 +240,8 @@ def test_daily_bars_range_paginates_stops_early_and_uses_milli_prices() -> None:
     try:
         start_d = all_days[395]
         end_d = all_days[405]
-        result = cap.daily_bars_range(STOCK, start_d, end_d, END)
+        result = cap.daily_bars_range((STOCK,), start_d, end_d, END)[STOCK]
+        assert isinstance(result, HistoricalDailyBars)
         assert result.security == STOCK
         assert result.start_date == start_d
         assert result.end_date == end_d
@@ -348,7 +352,8 @@ def test_short_intermediate_pages_under_800_continue_until_empty_page() -> None:
     client.bars.get.side_effect = get_bars
     plugin, cap = open_capability(Clock(), client)
     try:
-        daily = cap.daily_bars_range(STOCK, date(2025, 3, 1), date(2025, 3, 5), END)
+        daily = cap.daily_bars_range((STOCK,), date(2025, 3, 1), date(2025, 3, 5), END)[STOCK]
+        assert isinstance(daily, HistoricalDailyBars)
         assert daily_starts == [0, 2, 4, 5]
         assert [b.trading_date for b in daily.bars] == [
             date(2025, 3, 1),
@@ -358,7 +363,8 @@ def test_short_intermediate_pages_under_800_continue_until_empty_page() -> None:
             date(2025, 3, 5),
         ]
 
-        intraday = cap.intraday_bars(STOCK, date(2026, 11, 19), END)
+        intraday = cap.intraday_bars((STOCK,), date(2026, 11, 19), END)[STOCK]
+        assert isinstance(intraday, HistoricalIntraday)
         assert minute_starts == [0, 1, 2]
         assert intraday.series_kind == "ohlc"
         assert intraday.previous_close == Decimal("10.00")
@@ -424,14 +430,16 @@ def test_daily_bars_range_preloads_directory_for_etf_three_decimals_and_supports
     client.bars.get.side_effect = get_bars
     plugin, cap = open_capability(Clock(), client)
     try:
-        etf_res = cap.daily_bars_range(ETF_551, date(2025, 3, 1), date(2025, 3, 31), END)
+        etf_res = cap.daily_bars_range((ETF_551,), date(2025, 3, 1), date(2025, 3, 31), END)[ETF_551]
+        assert isinstance(etf_res, HistoricalDailyBars)
         assert events[:2] == ["codes:sh", "bars:sh551000"]
         assert len(etf_res.bars) == 1
         assert etf_res.bars[0].open == Decimal("3.841")
         assert etf_res.bars[0].close == Decimal("3.842")
         assert etf_res.bars[0].volume_shares == Decimal(20000)
 
-        idx_res = cap.daily_bars_range(HS300, date(2025, 3, 1), date(2025, 3, 31), END)
+        idx_res = cap.daily_bars_range((HS300,), date(2025, 3, 1), date(2025, 3, 31), END)[HS300]
+        assert isinstance(idx_res, HistoricalDailyBars)
         assert len(idx_res.bars) == 1
         assert idx_res.bars[0].close == Decimal("3915.25")
         assert idx_res.bars[0].volume_shares is None
@@ -482,27 +490,30 @@ def test_daily_bars_range_falls_back_to_delisted_bars_for_ordinary_stock() -> No
     client.delisted_bars.get.side_effect = get_delisted
     plugin, cap = open_capability(Clock(), client)
     try:
-        result = cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 5), END)
+        result = cap.daily_bars_range((delisted_stock,), date(2022, 6, 1), date(2022, 6, 5), END)[delisted_stock]
+        assert isinstance(result, HistoricalDailyBars)
         assert result.security == delisted_stock
         assert result.delisted is True
         assert [b.trading_date for b in result.bars] == [date(2022, 6, 1), date(2022, 6, 2)]
         assert result.bars[0].close == Decimal("1.23")
         assert result.bars[0].volume_shares == Decimal(30000)
-        assert delisted_calls == [("000018", "day", 0, 800), ("000018", "day", 3, 800)]
+        assert delisted_calls == [("sz000018", "day", 0, 800), ("sz000018", "day", 3, 800)]
 
         client.delisted_bars.get.side_effect = None
         client.delisted_bars.get.return_value = Row(exchange="sz", code="000018", market_id=0, bars=[])
-        empty_res = cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 5), END)
+        empty_res = cap.daily_bars_range((delisted_stock,), date(2022, 6, 1), date(2022, 6, 5), END)[delisted_stock]
+        assert isinstance(empty_res, HistoricalDailyBars)
         assert empty_res.bars == ()
         assert empty_res.delisted is False
 
         with pytest.raises(Rejected) as invalid_range:
-            cap.daily_bars_range(delisted_stock, date(2022, 6, 5), date(2022, 6, 1), END)
+            cap.daily_bars_range((delisted_stock,), date(2022, 6, 5), date(2022, 6, 1), END)
         assert invalid_range.value.problem.code == "invalid"
 
         client.delisted_bars.get.reset_mock()
         client.bars.get.return_value = Row(exchange="sh", code="510300", market_id=1, bars=[])
-        etf_empty = cap.daily_bars_range(ETF, date(2022, 6, 1), date(2022, 6, 5), END)
+        etf_empty = cap.daily_bars_range((ETF,), date(2022, 6, 1), date(2022, 6, 5), END)[ETF]
+        assert isinstance(etf_empty, HistoricalDailyBars)
         assert etf_empty.bars == () and etf_empty.delisted is False
         client.delisted_bars.get.assert_not_called()
     finally:
@@ -559,14 +570,15 @@ def test_delisted_bars_paginates_stops_early_isolates_soft_miss_and_propagates_t
     starts: list[int] = []
 
     def paginated_delisted(code: str, *, period: str = "day", start: int = 0, count: int = 800) -> Row:
-        assert (code, period, count) == ("000018", "day", 800)
+        assert (code, period, count) == ("sz000018", "day", 800)
         starts.append(start)
         return Row(exchange="sz", code="000018", market_id=0, bars=pages.get(start, []))
 
     client.delisted_bars.get.side_effect = paginated_delisted
     plugin, cap = open_capability(Clock(), client)
     try:
-        res = cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 6), END)
+        res = cap.daily_bars_range((delisted_stock,), date(2022, 6, 1), date(2022, 6, 6), END)[delisted_stock]
+        assert isinstance(res, HistoricalDailyBars)
         assert starts == [0, 2]
         assert res.delisted is True
         assert [b.trading_date for b in res.bars] == [date(2022, 6, 1), date(2022, 6, 6)]
@@ -581,23 +593,24 @@ def test_delisted_bars_paginates_stops_early_isolates_soft_miss_and_propagates_t
 
         client.delisted_bars.get.side_effect = stop_after_first_page
         with pytest.raises(Rejected) as mid_stopped:
-            cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 6), END, stop=stop_between)
+            cap.daily_bars_range((delisted_stock,), date(2022, 6, 1), date(2022, 6, 6), END, stop=stop_between)
         assert mid_stopped.value.problem.code == "timeout"
         assert stop_starts == [0]
 
         client.delisted_bars.get.side_effect = EltdxError("code not in delisted directory")
-        soft_miss = cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 6), END)
+        soft_miss = cap.daily_bars_range((delisted_stock,), date(2022, 6, 1), date(2022, 6, 6), END)[delisted_stock]
+        assert isinstance(soft_miss, HistoricalDailyBars)
         assert soft_miss.bars == ()
         assert soft_miss.delisted is False
 
         client.delisted_bars.get.side_effect = TransportError("socket reset")
         with pytest.raises(Rejected) as transport_err:
-            cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 6), END)
+            cap.daily_bars_range((delisted_stock,), date(2022, 6, 1), date(2022, 6, 6), END)
         assert transport_err.value.problem.code == "read_failed"
 
         client.delisted_bars.get.side_effect = ResponseTimeoutError("delisted read timed out")
         with pytest.raises(Rejected) as timeout_err:
-            cap.daily_bars_range(delisted_stock, date(2022, 6, 1), date(2022, 6, 6), END)
+            cap.daily_bars_range((delisted_stock,), date(2022, 6, 1), date(2022, 6, 6), END)
         assert timeout_err.value.problem.code == "timeout"
     finally:
         plugin.close()
@@ -690,7 +703,8 @@ def test_intraday_bars_prefers_native_1m_ohlc_when_within_window() -> None:
     client.bars.get.side_effect = get_bars
     plugin, cap = open_capability(Clock(), client)
     try:
-        result = cap.intraday_bars(STOCK, target_day, END)
+        result = cap.intraday_bars((STOCK,), target_day, END)[STOCK]
+        assert isinstance(result, HistoricalIntraday)
         assert events[:2] == ["codes:sz", "bars:sz000001:1m:0"]
         assert result.security == STOCK
         assert result.trading_date == target_day
@@ -768,7 +782,8 @@ def test_intraday_bars_stitches_target_day_split_across_multiple_1m_pages() -> N
     client.bars.get.side_effect = get_bars
     plugin, cap = open_capability(Clock(), client)
     try:
-        result = cap.intraday_bars(STOCK, target_day, END)
+        result = cap.intraday_bars((STOCK,), target_day, END)[STOCK]
+        assert isinstance(result, HistoricalIntraday)
         assert starts == [0, 800]
         assert result.series_kind == "ohlc"
         assert result.previous_close == Decimal("9.91")
@@ -804,7 +819,8 @@ def test_intraday_bars_returns_empty_ohlc_when_suspended_day_bracketed_by_1m_win
     )
     plugin, cap = open_capability(Clock(), client)
     try:
-        result = cap.intraday_bars(STOCK, date(2026, 11, 18), END)
+        result = cap.intraday_bars((STOCK,), date(2026, 11, 18), END)[STOCK]
+        assert isinstance(result, HistoricalIntraday)
         assert result.series_kind == "ohlc"
         assert result.previous_close == Decimal("10.00")
         assert result.open_price is None
@@ -854,7 +870,8 @@ def test_intraday_bars_falls_back_to_minutes_history_when_target_day_straddles_o
     )
     plugin, cap = open_capability(Clock(), client)
     try:
-        result = cap.intraday_bars(STOCK, target_day, END)
+        result = cap.intraday_bars((STOCK,), target_day, END)[STOCK]
+        assert isinstance(result, HistoricalIntraday)
         assert result.series_kind == "tick_series"
         assert result.previous_close == Decimal("9.80")
         assert result.open_price == Decimal("9.85")
@@ -929,7 +946,8 @@ def test_intraday_bars_falls_back_to_240_point_minutes_history_for_multi_year_st
     client.minutes.history.side_effect = get_minutes_history
     plugin, cap = open_capability(Clock(), client)
     try:
-        stock_res = cap.intraday_bars(STOCK, old_day, END)
+        stock_res = cap.intraday_bars((STOCK,), old_day, END)[STOCK]
+        assert isinstance(stock_res, HistoricalIntraday)
         assert stock_res.series_kind == "tick_series"
         assert stock_res.trading_date == old_day
         assert stock_res.previous_close == Decimal("12.34")
@@ -945,7 +963,8 @@ def test_intraday_bars_falls_back_to_240_point_minutes_history_for_multi_year_st
         assert stock_res.bars[0].volume_shares == Decimal(700)
         assert stock_res.bars[0].amount == Decimal("8680.00")
 
-        etf_res = cap.intraday_bars(ETF_551, old_day, END)
+        etf_res = cap.intraday_bars((ETF_551,), old_day, END)[ETF_551]
+        assert isinstance(etf_res, HistoricalIntraday)
         assert events.index("codes:sh") < events.index(f"minutes:sh551000:{old_day.isoformat()}")
         assert etf_res.series_kind == "tick_series"
         assert etf_res.previous_close == Decimal("3.842")
@@ -956,7 +975,8 @@ def test_intraday_bars_falls_back_to_240_point_minutes_history_for_multi_year_st
         assert etf_res.bars[0].volume_shares == Decimal(1000)
         assert etf_res.bars[0].amount == Decimal("3842.00")
 
-        idx_res = cap.intraday_bars(HS300, old_day, END)
+        idx_res = cap.intraday_bars((HS300,), old_day, END)[HS300]
+        assert isinstance(idx_res, HistoricalIntraday)
         assert idx_res.series_kind == "tick_series"
         assert idx_res.previous_close == Decimal("4150.25")
         assert idx_res.open_price is None
@@ -982,7 +1002,8 @@ def test_intraday_bars_handles_suspended_minutes_history_and_rejects_bad_date_or
             open_price=None,
             points=(),
         )
-        empty_res = cap.intraday_bars(STOCK, old_day, END)
+        empty_res = cap.intraday_bars((STOCK,), old_day, END)[STOCK]
+        assert isinstance(empty_res, HistoricalIntraday)
         assert empty_res.series_kind == "tick_series"
         assert empty_res.previous_close == Decimal("10.50")
         assert empty_res.open_price is None
@@ -997,7 +1018,8 @@ def test_intraday_bars_handles_suspended_minutes_history_and_rejects_bad_date_or
             open_price=None,
             points=tuple(_minute_points(old_day, base_milli=10500, step_milli=0, volume=0)),
         )
-        zero_vol_res = cap.intraday_bars(STOCK, old_day, END)
+        zero_vol_res = cap.intraday_bars((STOCK,), old_day, END)[STOCK]
+        assert isinstance(zero_vol_res, HistoricalIntraday)
         assert zero_vol_res.bars == ()
         assert zero_vol_res.open_price is None
         assert zero_vol_res.previous_close == Decimal("10.50")
@@ -1011,9 +1033,8 @@ def test_intraday_bars_handles_suspended_minutes_history_and_rejects_bad_date_or
             open_price=None,
             points=tuple(_minute_points(date(2022, 9, 2), base_milli=10500)),
         )
-        with pytest.raises(Rejected) as wrong_date:
-            cap.intraday_bars(STOCK, old_day, END)
-        assert wrong_date.value.problem.code == "read_failed"
+        wrong_date = cap.intraday_bars((STOCK,), old_day, END)[STOCK]
+        assert isinstance(wrong_date, Problem) and wrong_date.code == "read_failed"
     finally:
         plugin.close()
 
@@ -1023,9 +1044,8 @@ def test_intraday_bars_handles_suspended_minutes_history_and_rejects_bad_date_or
     )
     bad_plugin, bad_cap = open_capability(Clock(), bad_client)
     try:
-        with pytest.raises(Rejected) as bad_precision:
-            bad_cap.intraday_bars(ETF_551, old_day, END)
-        assert bad_precision.value.problem.code == "read_failed"
+        bad_precision = bad_cap.intraday_bars((ETF_551,), old_day, END)[ETF_551]
+        assert isinstance(bad_precision, Problem) and bad_precision.code == "read_failed"
     finally:
         bad_plugin.close()
 
@@ -1108,12 +1128,14 @@ def test_intraday_bars_handles_midday_1300_alias_and_skips_1m_for_old_dates() ->
     )
     plugin, cap = open_capability(Clock(midday), client)
     try:
-        recent = cap.intraday_bars(STOCK, recent_day, deadline)
+        recent = cap.intraday_bars((STOCK,), recent_day, deadline)[STOCK]
+        assert isinstance(recent, HistoricalIntraday)
         assert recent.series_kind == "ohlc"
         assert recent.previous_close == Decimal("10.01")
         assert [b.close for b in recent.bars] == [Decimal("10.06"), Decimal("10.09")]
 
-        today = cap.intraday_bars(STOCK, midday.date(), deadline)
+        today = cap.intraday_bars((STOCK,), midday.date(), deadline)[STOCK]
+        assert isinstance(today, HistoricalIntraday)
         assert today.series_kind == "ohlc"
         assert today.previous_close == Decimal("10.09")
         assert [(b.start.hour, b.start.minute, b.end.hour, b.end.minute) for b in today.bars] == [
@@ -1123,7 +1145,8 @@ def test_intraday_bars_handles_midday_1300_alias_and_skips_1m_for_old_dates() ->
         assert today.bars[-1].close == Decimal("10.12")
 
         client.bars.get.reset_mock()
-        historical = cap.intraday_bars(STOCK, old_day, deadline)
+        historical = cap.intraday_bars((STOCK,), old_day, deadline)[STOCK]
+        assert isinstance(historical, HistoricalIntraday)
         assert historical.series_kind == "tick_series"
         assert len(historical.bars) == 240
         client.bars.get.assert_not_called()
@@ -1199,11 +1222,12 @@ def test_intraday_bars_many_recent_matches_single_for_all_fields() -> None:
     client.bars.get.side_effect = single_bars
     plugin, cap = open_capability(Clock(), client)
     try:
-        expected1 = cap.intraday_bars(STOCK, target_day, END)
-        expected2 = cap.intraday_bars(other, target_day, END)
+        expected1 = cap.intraday_bars((STOCK,), target_day, END)[STOCK]
+        expected2 = cap.intraday_bars((other,), target_day, END)[other]
+        assert isinstance(expected1, HistoricalIntraday) and isinstance(expected2, HistoricalIntraday)
         client.bars.get.reset_mock()
         client.bars.get.side_effect = batch_bars
-        got = cap.intraday_bars_many((STOCK, other), target_day, END)
+        got = cap.intraday_bars((STOCK, other), target_day, END)
         assert set(got) == {STOCK, other}
         got1 = got[STOCK]
         got2 = got[other]
@@ -1242,10 +1266,11 @@ def test_intraday_bars_many_falls_back_to_minutes_history_for_old_dates_and_miss
     client.minutes.history.side_effect = minutes_single
     plugin, cap = open_capability(Clock(), client)
     try:
-        expected = cap.intraday_bars(STOCK, old_day, END)
+        expected = cap.intraday_bars((STOCK,), old_day, END)[STOCK]
+        assert isinstance(expected, HistoricalIntraday)
         client.minutes.history.reset_mock()
         client.minutes.history.side_effect = minutes_batch
-        got = cap.intraday_bars_many((STOCK, other, missing), old_day, END)
+        got = cap.intraday_bars((STOCK, other, missing), old_day, END)
         got_stock = got[STOCK]
         assert isinstance(got_stock, HistoricalIntraday)
         assert replace(got_stock, stamp=expected.stamp) == expected
@@ -1301,7 +1326,7 @@ def test_intraday_bars_many_stops_early_on_exhausted_window_and_falls_back_to_mi
     client.minutes.history.side_effect = get_minutes
     plugin, cap = open_capability(Clock(), client)
     try:
-        out = cap.intraday_bars_many((STOCK,), target_day, END)
+        out = cap.intraday_bars((STOCK,), target_day, END)
         entry = out[STOCK]
         assert isinstance(entry, HistoricalIntraday)
         assert entry.series_kind == "tick_series"
@@ -1366,7 +1391,7 @@ def test_intraday_bars_many_isolates_directory_invalid_and_duplicate_1m_bar() ->
     client.bars.get.side_effect = batch_bars
     plugin, cap = open_capability(Clock(), client)
     try:
-        out = cap.intraday_bars_many((ETF_551, STOCK, other), target_day, END)
+        out = cap.intraday_bars((ETF_551, STOCK, other), target_day, END)
         etf_entry = out[ETF_551]
         stock_entry = out[STOCK]
         other_entry = out[other]
@@ -1435,7 +1460,7 @@ def test_intraday_bars_many_single_fallback_passes_scalar_str() -> None:
     client.minutes.history.side_effect = fallback_minutes
     plugin, cap = open_capability(Clock(), client)
     try:
-        recent = cap.intraday_bars_many((STOCK, other), target_day, END)
+        recent = cap.intraday_bars((STOCK, other), target_day, END)
         assert bar_calls == [["sz000001", "sh600000"], "sz000001", "sh600000"]
         assert minute_calls == ["sz000001"]
         recent_stock = recent[STOCK]
@@ -1444,10 +1469,185 @@ def test_intraday_bars_many_single_fallback_passes_scalar_str() -> None:
         assert isinstance(recent_other, HistoricalIntraday) and recent_other.series_kind == "ohlc"
 
         minute_calls.clear()
-        old = cap.intraday_bars_many((STOCK, other), old_day, END)
+        old = cap.intraday_bars((STOCK, other), old_day, END)
         assert minute_calls == [["sz000001", "sh600000"], "sz000001", "sh600000"]
         assert all(
             isinstance(entry, HistoricalIntraday) and entry.series_kind == "tick_series" for entry in old.values()
         )
+    finally:
+        plugin.close()
+
+
+def test_daily_bars_range_batches_active_and_delisted_fallback_with_isolation() -> None:
+    active = Security("SH", "600000")
+    delisted_a = Security("SZ", "000018")
+    delisted_b = Security("SH", "600018")
+    soft_miss = Security("SZ", "000019")
+    bad_member = Security("SH", "600019")
+    start_d = date(2022, 6, 1)
+    end_d = date(2022, 6, 5)
+    client = sdk()
+    bar_calls: list[tuple[str | list[str], int]] = []
+    delisted_calls: list[tuple[str | list[str], int]] = []
+
+    def batch_active(code: str | list[str], *, start: int = 0, **_kw: object) -> dict[str, Row]:
+        bar_calls.append((code, start))
+        assert isinstance(code, list)
+        out: dict[str, Row] = {}
+        for item in code:
+            if item == "sh600000" and start == 0:
+                bars = [
+                    _kline(
+                        datetime(2022, 6, 2, 9, 30, tzinfo=BEIJING),
+                        open_milli=10000,
+                        high_milli=10100,
+                        low_milli=9900,
+                        close_milli=10050,
+                    ),
+                    _kline(
+                        datetime(2022, 5, 31, 9, 30, tzinfo=BEIJING),
+                        open_milli=9900,
+                        high_milli=10000,
+                        low_milli=9850,
+                        close_milli=9950,
+                    ),
+                ][::-1]
+                out[item] = Row(exchange="sh", code="600000", market_id=1, bars=bars)
+            elif item == "sh600019":
+                out[item] = Row(exchange="sz", code="000001", market_id=0, bars=[])
+            else:
+                out[item] = Row(exchange=item[:2], code=item[2:], market_id=int(item.startswith("sh")), bars=[])
+        return out
+
+    def batch_delisted(code: str | list[str], *, start: int = 0, **_kw: object) -> Row | dict[str, Row]:
+        delisted_calls.append((code, start))
+        if isinstance(code, list):
+            raise EltdxError("batch delisted failed")
+        if code == "sz000019":
+            raise EltdxError("not delisted")
+        if start > 0:
+            return Row(exchange=code[:2], code=code[2:], market_id=int(code.startswith("sh")), bars=[])
+        return Row(
+            exchange=code[:2],
+            code=code[2:],
+            market_id=int(code.startswith("sh")),
+            bars=[
+                _kline(
+                    datetime(2022, 6, 3, 0, 0, tzinfo=BEIJING),
+                    open_milli=2000,
+                    high_milli=2100,
+                    low_milli=1950,
+                    close_milli=2050,
+                )
+            ],
+        )
+
+    client.bars.get.side_effect = batch_active
+    client.delisted_bars.get.side_effect = batch_delisted
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        out = cap.daily_bars_range((active, delisted_a, delisted_b, soft_miss, bad_member), start_d, end_d, END)
+        assert bar_calls == [(["sh600000", "sz000018", "sh600018", "sz000019", "sh600019"], 0)]
+        assert delisted_calls == [
+            (["sz000018", "sh600018", "sz000019"], 0),
+            ("sz000018", 0),
+            ("sh600018", 0),
+            ("sz000019", 0),
+            (["sz000018", "sh600018"], 1),
+            ("sz000018", 1),
+            ("sh600018", 1),
+        ]
+        res_active = out[active]
+        res_da = out[delisted_a]
+        res_db = out[delisted_b]
+        res_soft = out[soft_miss]
+        res_bad = out[bad_member]
+        assert isinstance(res_active, HistoricalDailyBars) and res_active.delisted is False
+        assert [b.close for b in res_active.bars] == [Decimal("10.05")]
+        assert isinstance(res_da, HistoricalDailyBars) and res_da.delisted is True
+        assert isinstance(res_db, HistoricalDailyBars) and res_db.delisted is True
+        assert isinstance(res_soft, HistoricalDailyBars) and res_soft.delisted is False and res_soft.bars == ()
+        assert isinstance(res_bad, Problem) and res_bad.code == "read_failed" and res_bad.subject == bad_member
+    finally:
+        plugin.close()
+
+
+def test_capital_changes_chunks_at_75_skips_indices_and_isolates_failures() -> None:
+    many = tuple(Security("SZ", f"{i:06d}") for i in range(1, 77))
+    client = sdk()
+    calls: list[str | list[str]] = []
+
+    def cap_changes(code: str | list[str]) -> Row:
+        calls.append(code)
+        if isinstance(code, str):
+            return Row(
+                exchange=code[:2],
+                code=code[2:],
+                market_id=0,
+                records=[
+                    Row(
+                        exchange=code[:2],
+                        code=code[2:],
+                        market_id=0,
+                        date=date(2024, 5, 1),
+                        category_raw=1,
+                        c1_value=1.0,
+                        c2_value=0.0,
+                        c3_value=0.0,
+                        c4_value=0.0,
+                    )
+                ],
+            )
+        return Row(
+            blocks=tuple(
+                Row(
+                    exchange=item[:2],
+                    code=item[2:],
+                    full_code=item,
+                    market_id=0,
+                    records=[
+                        Row(
+                            exchange=item[:2],
+                            code=item[2:],
+                            market_id=0,
+                            date=date(2024, 5, 1),
+                            category_raw=1,
+                            c1_value=1.0,
+                            c2_value=0.0,
+                            c3_value=0.0,
+                            c4_value=0.0,
+                        )
+                    ],
+                )
+                for item in code
+            )
+        )
+
+    client.corporate.capital_changes.side_effect = cap_changes
+    plugin, cap = open_capability(Clock(), client)
+    try:
+        out = cap.capital_changes((HS300, *many), END)
+        assert len(calls) == 2
+        assert isinstance(calls[0], list) and len(calls[0]) == 75
+        assert calls[1] == "sz000076"
+        idx_res = out[HS300]
+        assert isinstance(idx_res, CapitalChanges) and idx_res.actions == ()
+        assert all(isinstance(out[sec], CapitalChanges) for sec in many)
+
+        client.corporate.capital_changes.reset_mock()
+        s_ok, s_bad = many[0], many[1]
+
+        def failing_batch(code: str | list[str]) -> Row:
+            if isinstance(code, list):
+                raise EltdxError("batch failed")
+            if code == "sz000002":
+                raise EltdxError("single failed")
+            return cap_changes(code)
+
+        client.corporate.capital_changes.side_effect = failing_batch
+        partial = cap.capital_changes((s_ok, s_bad), END)
+        assert isinstance(partial[s_ok], CapitalChanges)
+        bad_entry = partial[s_bad]
+        assert isinstance(bad_entry, Problem) and bad_entry.code == "read_failed" and bad_entry.subject == s_bad
     finally:
         plugin.close()

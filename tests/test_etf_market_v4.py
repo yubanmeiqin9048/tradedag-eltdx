@@ -9,7 +9,7 @@ import pytest
 from eltdx.models import TradePage, TradeTick
 from eltdx.models.limit import SpecialLimitRecord
 from helpers import BEIJING, END, START, STOCK, Clock, open_capability, record, sdk
-from tradedag_sdk import InputSpec, Problem, Quote, Rejected, Security, SecurityFacts
+from tradedag_sdk import History, InputSpec, Problem, Quote, Rejected, Security, SecurityFacts
 
 SH_ETF = Security("SH", "510300")
 SH_551_ETF = Security("SH", "551000")
@@ -68,7 +68,7 @@ def test_quote_many_preloads_directory_before_snapshots_on_cold_start_for_etfs()
     client.quotes.get_snapshots.side_effect = snapshots
     plugin, cap = open_capability(Clock(), client)
     try:
-        result = cap.quote_many((SH_551_ETF,), END, fields=("last",))
+        result = cap.quotes((SH_551_ETF,), END, fields=("last",))
         quote = result[SH_551_ETF]
         assert isinstance(quote, Quote)
         assert quote.last == Decimal("1.234")
@@ -113,7 +113,10 @@ def test_single_quote_and_history_preserve_three_decimal_etf_prices(etf: Securit
     )
     plugin, cap = open_capability(clock, client)
     try:
-        quote = cap.quote(etf, clock.now() + timedelta(minutes=1))
+        quote = cap.quotes((etf,), clock.now() + timedelta(minutes=1), fields=("book", "upper_limit", "lower_limit"))[
+            etf
+        ]
+        assert isinstance(quote, Quote)
         assert quote.security == etf and quote.security.name == "样本ETF"
         assert (quote.last, quote.open, quote.previous_close) == (Decimal("1.234"), Decimal("1.21"), Decimal("1.2"))
         assert quote.volume_shares == Decimal(20000)
@@ -121,7 +124,10 @@ def test_single_quote_and_history_preserve_three_decimal_etf_prices(etf: Securit
         assert quote.asks[0].price == Decimal("1.235") and quote.asks[0].shares == Decimal(2000)
         assert quote.problems == ()
 
-        history = cap.history(etf, InputSpec("day", "none", False, 1), clock.now(), clock.now() + timedelta(minutes=1))
+        history = cap.histories(
+            (etf,), InputSpec("day", "none", False, 1), clock.now(), clock.now() + timedelta(minutes=1)
+        )[etf]
+        assert isinstance(history, History)
         assert history.security == etf and len(history.bars) == 1
         assert (history.bars[0].open, history.bars[0].close, history.bars[0].volume_shares) == (
             Decimal("1.201"),
@@ -156,12 +162,11 @@ def test_invalid_directory_multiple_or_decimal_rejected_for_etf(multiple: int, d
     client.quotes.get_snapshots.return_value = [_etf_snapshot(SH_551_ETF), _etf_snapshot(SH_ETF)]
     plugin, cap = open_capability(Clock(), client)
     try:
-        with pytest.raises(Rejected) as single_err:
-            cap.quote(SH_551_ETF, END)
-        assert single_err.value.problem.code == "read_failed"
-        assert single_err.value.problem.subject == SH_551_ETF
+        single_err = cap.quotes((SH_551_ETF,), END, fields=("book", "upper_limit", "lower_limit"))[SH_551_ETF]
+        assert isinstance(single_err, Problem) and single_err.code == "read_failed"
+        assert single_err.subject == SH_551_ETF
 
-        batch = cap.quote_many((SH_551_ETF, SH_ETF), END, fields=("last",))
+        batch = cap.quotes((SH_551_ETF, SH_ETF), END, fields=("last",))
         bad_entry = batch[SH_551_ETF]
         assert isinstance(bad_entry, Problem) and bad_entry.code == "read_failed" and bad_entry.subject == SH_551_ETF
         ok_entry = batch[SH_ETF]
@@ -175,10 +180,9 @@ def test_invalid_directory_decimal_rejected_for_ordinary_stock() -> None:
     client.codes.list.return_value = [record(name="普通股", category="a_share", multiple=100, decimal=3)]
     plugin, cap = open_capability(Clock(), client)
     try:
-        with pytest.raises(Rejected) as single_err:
-            cap.quote(STOCK, END)
-        assert single_err.value.problem.code == "read_failed"
-        assert single_err.value.problem.subject == STOCK
+        single_err = cap.quotes((STOCK,), END, fields=("book", "upper_limit", "lower_limit"))[STOCK]
+        assert isinstance(single_err, Problem) and single_err.code == "read_failed"
+        assert single_err.subject == STOCK
     finally:
         plugin.close()
 
@@ -247,7 +251,7 @@ def test_auction_and_quote_many_scale_0fc5_price_acc_raw_by_security_tick(
         assert auction.price == expected_price
         assert auction.shares == 8300
 
-        quote = cap.quote_many((security,), END, fields=("auction_price", "auction_amount"))[security]
+        quote = cap.quotes((security,), END, fields=("auction_price", "auction_amount"))[security]
         assert isinstance(quote, Quote)
         assert quote.open == expected_price
         assert quote.auction_price == expected_price
@@ -378,7 +382,10 @@ def test_facts_populates_identity_st_and_t_plus_zero_from_directory_and_mac_wire
 
     plugin, cap = open_capability(Clock(), client)
     try:
-        stock_facts = cap.facts(STOCK, END)
+        stock_facts = cap.facts(
+            (STOCK,), END, fields=("name", "ordinary_a_share", "exchange_traded_etf", "st", "t_plus_zero", "suspended")
+        )[STOCK]
+        assert isinstance(stock_facts, SecurityFacts)
         assert (
             stock_facts.ordinary_a_share,
             stock_facts.exchange_traded_etf,
@@ -387,7 +394,10 @@ def test_facts_populates_identity_st_and_t_plus_zero_from_directory_and_mac_wire
         ) == (True, False, False, False)
         assert len(executed_requests) == 0
 
-        idx_facts = cap.facts(HS300, END)
+        idx_facts = cap.facts(
+            (HS300,), END, fields=("name", "ordinary_a_share", "exchange_traded_etf", "st", "t_plus_zero", "suspended")
+        )[HS300]
+        assert isinstance(idx_facts, SecurityFacts)
         assert (
             idx_facts.ordinary_a_share,
             idx_facts.exchange_traded_etf,
@@ -396,7 +406,21 @@ def test_facts_populates_identity_st_and_t_plus_zero_from_directory_and_mac_wire
         ) == (False, False, False, None)
         assert len(executed_requests) == 0
 
-        t0_facts = cap.facts(sh_t0, END, financial=True)
+        t0_facts = cap.facts(
+            (sh_t0,),
+            END,
+            fields=(
+                "name",
+                "ordinary_a_share",
+                "exchange_traded_etf",
+                "st",
+                "t_plus_zero",
+                "suspended",
+                "circulating_shares",
+                "total_shares",
+            ),
+        )[sh_t0]
+        assert isinstance(t0_facts, SecurityFacts)
         assert (
             t0_facts.security.name,
             t0_facts.ordinary_a_share,
@@ -410,7 +434,12 @@ def test_facts_populates_identity_st_and_t_plus_zero_from_directory_and_mac_wire
         ) == ("纳指ETF", False, True, False, False, True, None, None, None)
         client.corporate.finance_batch.assert_not_called()
 
-        t1_facts = cap.facts(SZ_159_ETF, END)
+        t1_facts = cap.facts(
+            (SZ_159_ETF,),
+            END,
+            fields=("name", "ordinary_a_share", "exchange_traded_etf", "st", "t_plus_zero", "suspended"),
+        )[SZ_159_ETF]
+        assert isinstance(t1_facts, SecurityFacts)
         assert (
             t1_facts.ordinary_a_share,
             t1_facts.exchange_traded_etf,
@@ -420,7 +449,10 @@ def test_facts_populates_identity_st_and_t_plus_zero_from_directory_and_mac_wire
         assert len(executed_requests) == 2
 
         connection.execute.side_effect = OSError("mac down")
-        fallback_facts = cap.facts(sh_t0, END)
+        fallback_facts = cap.facts(
+            (sh_t0,), END, fields=("name", "ordinary_a_share", "exchange_traded_etf", "st", "t_plus_zero", "suspended")
+        )[sh_t0]
+        assert isinstance(fallback_facts, SecurityFacts)
         assert (
             fallback_facts.ordinary_a_share,
             fallback_facts.exchange_traded_etf,
@@ -465,14 +497,22 @@ def test_facts_distinguishes_unsupported_and_unknown_directory_categories() -> N
     ]
     plugin, cap = open_capability(Clock(), client, mac_reader=mac_reader)
     try:
-        unsupported = cap.facts(SH_ETF, END)
+        unsupported = cap.facts(
+            (SH_ETF,), END, fields=("name", "ordinary_a_share", "exchange_traded_etf", "st", "t_plus_zero", "suspended")
+        )[SH_ETF]
+        assert isinstance(unsupported, SecurityFacts)
         assert (
             unsupported.ordinary_a_share,
             unsupported.exchange_traded_etf,
             unsupported.t_plus_zero,
         ) == (False, False, None)
 
-        unknown = cap.facts(SH_551_ETF, END)
+        unknown = cap.facts(
+            (SH_551_ETF,),
+            END,
+            fields=("name", "ordinary_a_share", "exchange_traded_etf", "st", "t_plus_zero", "suspended"),
+        )[SH_551_ETF]
+        assert isinstance(unknown, SecurityFacts)
         assert (
             unknown.ordinary_a_share,
             unknown.exchange_traded_etf,
@@ -480,7 +520,12 @@ def test_facts_distinguishes_unsupported_and_unknown_directory_categories() -> N
             unknown.t_plus_zero,
         ) == (None, None, None, None)
 
-        absent = cap.facts(SZ_159_ETF, END)
+        absent = cap.facts(
+            (SZ_159_ETF,),
+            END,
+            fields=("name", "ordinary_a_share", "exchange_traded_etf", "st", "t_plus_zero", "suspended"),
+        )[SZ_159_ETF]
+        assert isinstance(absent, SecurityFacts)
         assert (
             absent.ordinary_a_share,
             absent.exchange_traded_etf,
@@ -525,7 +570,10 @@ def test_facts_non_matching_directory_category_with_non_stock_multiple_or_decima
     ]
     plugin, cap = open_capability(Clock(), client, mac_reader=mac_reader)
     try:
-        etf_bond = cap.facts(SH_ETF, END)
+        etf_bond = cap.facts((SH_ETF,), END, fields=("name", "ordinary_a_share", "exchange_traded_etf", "t_plus_zero"))[
+            SH_ETF
+        ]
+        assert isinstance(etf_bond, SecurityFacts)
         assert (
             etf_bond.security.name,
             etf_bond.ordinary_a_share,
@@ -533,7 +581,10 @@ def test_facts_non_matching_directory_category_with_non_stock_multiple_or_decima
             etf_bond.t_plus_zero,
         ) == ("错配债券ETF号段", False, False, None)
 
-        stock_bond = cap.facts(STOCK, END)
+        stock_bond = cap.facts(
+            (STOCK,), END, fields=("name", "ordinary_a_share", "exchange_traded_etf", "t_plus_zero")
+        )[STOCK]
+        assert isinstance(stock_bond, SecurityFacts)
         assert (
             stock_bond.security.name,
             stock_bond.ordinary_a_share,
@@ -542,12 +593,14 @@ def test_facts_non_matching_directory_category_with_non_stock_multiple_or_decima
         ) == ("错配债券A股号段", False, False, None)
 
         for bad_etf in (SH_551_ETF, SH_STAR_588_ETF):
-            with pytest.raises(Rejected) as err:
-                cap.facts(bad_etf, END)
-            assert err.value.problem.code == "read_failed"
-            assert err.value.problem.subject == bad_etf
+            err = cap.facts((bad_etf,), END, fields=("name", "ordinary_a_share", "exchange_traded_etf", "t_plus_zero"))[
+                bad_etf
+            ]
+            assert isinstance(err, Problem)
+            assert err.code == "read_failed"
+            assert err.subject == bad_etf
 
-        batch = cap.facts_many(
+        batch = cap.facts(
             (SH_ETF, STOCK, SH_551_ETF, SH_STAR_588_ETF),
             END,
             fields=("name", "ordinary_a_share", "exchange_traded_etf", "t_plus_zero"),
@@ -611,7 +664,7 @@ def test_facts_many_skips_finance_and_industry_for_etfs_and_batches_mac_t0() -> 
 
     plugin, cap = open_capability(Clock(), client, mac_reader=fake_mac)
     try:
-        facts = cap.facts_many(
+        facts = cap.facts(
             (STOCK, SH_ETF, SZ_159_ETF, HS300),
             END,
             fields=("name", "exchange_traded_etf", "t_plus_zero", "circulating_shares", "listing_date", "industry"),
@@ -713,7 +766,7 @@ def test_native_mac_reader_chunks_t_plus_zero_batches_at_80(monkeypatch: pytest.
 
     plugin, cap = open_capability(Clock(), client)
     try:
-        facts = cap.facts_many(etfs, END, fields=("t_plus_zero",))
+        facts = cap.facts(etfs, END, fields=("t_plus_zero",))
         assert chunk_sizes == [80, 2]
         assert len(facts) == 82
         first = facts[etfs[0]]
@@ -776,11 +829,11 @@ def test_quote_many_reads_iopv_on_demand_via_mac_wire_and_nulls_non_positive_or_
 
     plugin, cap = open_capability(Clock(), client)
     try:
-        without_iopv = cap.quote_many((STOCK, HS300, SH_ETF, SZ_159_ETF, SH_551_ETF), END, fields=("last",))
+        without_iopv = cap.quotes((STOCK, HS300, SH_ETF, SZ_159_ETF, SH_551_ETF), END, fields=("last",))
         assert wire_requested == []
         assert all(isinstance(q, Quote) and q.iopv is None for q in without_iopv.values())
 
-        with_iopv = cap.quote_many((STOCK, HS300, SH_ETF, SZ_159_ETF, SH_551_ETF), END, fields=("last", "iopv"))
+        with_iopv = cap.quotes((STOCK, HS300, SH_ETF, SZ_159_ETF, SH_551_ETF), END, fields=("last", "iopv"))
         assert wire_requested == [[(1, "510300"), (0, "159915"), (1, "551000")]]
         sh_q = with_iopv[SH_ETF]
         sz_q = with_iopv[SZ_159_ETF]
@@ -815,7 +868,7 @@ def test_quote_many_iopv_quantization_and_invalid_values(raw_iopv: Any, expected
     mac_reader = Mock(return_value={SH_ETF: {"iopv": raw_iopv}})
     plugin, cap = open_capability(Clock(), client, mac_reader=mac_reader)
     try:
-        quote = cap.quote_many((SH_ETF,), END, fields=("last", "iopv"))[SH_ETF]
+        quote = cap.quotes((SH_ETF,), END, fields=("last", "iopv"))[SH_ETF]
         assert isinstance(quote, Quote)
         assert quote.iopv == expected
     finally:
@@ -840,7 +893,7 @@ def test_quote_many_iopv_mac_outage_attaches_field_problem_without_losing_last_p
     mac_reader = Mock(side_effect=OSError("mac timeout"))
     plugin, cap = open_capability(Clock(), client, mac_reader=mac_reader)
     try:
-        result = cap.quote_many((STOCK, SH_ETF), END, fields=("last", "iopv"))
+        result = cap.quotes((STOCK, SH_ETF), END, fields=("last", "iopv"))
         stock_q = result[STOCK]
         etf_q = result[SH_ETF]
         assert isinstance(stock_q, Quote) and stock_q.last == Decimal("10.5") and stock_q.problems == ()
@@ -882,13 +935,13 @@ def test_quote_many_skips_mac_iopv_and_iopv_problem_when_directory_confirms_non_
     mac_reader = Mock(return_value={SH_ETF: {"iopv": 1.2345}})
     plugin, cap = open_capability(Clock(), client, mac_reader=mac_reader)
     try:
-        bond_only = cap.quote_many((SH_551_ETF,), END, fields=("last", "iopv"))[SH_551_ETF]
+        bond_only = cap.quotes((SH_551_ETF,), END, fields=("last", "iopv"))[SH_551_ETF]
         assert isinstance(bond_only, Quote)
         assert bond_only.iopv is None
         assert bond_only.problems == ()
         mac_reader.assert_not_called()
 
-        mixed = cap.quote_many((SH_ETF, SH_551_ETF), END, fields=("last", "iopv"))
+        mixed = cap.quotes((SH_ETF, SH_551_ETF), END, fields=("last", "iopv"))
         etf_q = mixed[SH_ETF]
         bond_q = mixed[SH_551_ETF]
         assert isinstance(etf_q, Quote) and etf_q.iopv == Decimal("1.2345") and etf_q.problems == ()
@@ -898,7 +951,7 @@ def test_quote_many_skips_mac_iopv_and_iopv_problem_when_directory_confirms_non_
 
         mac_reader.reset_mock()
         mac_reader.side_effect = OSError("mac outage")
-        failed = cap.quote_many((SH_ETF, SH_551_ETF), END, fields=("last", "iopv"))
+        failed = cap.quotes((SH_ETF, SH_551_ETF), END, fields=("last", "iopv"))
         failed_etf = failed[SH_ETF]
         failed_bond = failed[SH_551_ETF]
         assert isinstance(failed_etf, Quote) and failed_etf.iopv is None
@@ -937,16 +990,16 @@ def test_etf_quote_prefers_special_limits_table_quantizes_float32_and_caches_per
     )
     plugin, cap = open_capability(clock, client)
     try:
-        q1 = cap.quote(SZ_159_ETF, END)
-        assert (q1.upper_limit, q1.lower_limit) == (Decimal("2.400"), Decimal("1.600"))
+        q1 = cap.quotes((SZ_159_ETF,), END, fields=("book", "upper_limit", "lower_limit"))[SZ_159_ETF]
+        assert isinstance(q1, Quote) and (q1.upper_limit, q1.lower_limit) == (Decimal("2.400"), Decimal("1.600"))
         assert q1.problems == ()
 
-        q2 = cap.quote(SZ_158_ETF, END)
-        assert (q2.upper_limit, q2.lower_limit) == (Decimal("1.235"), Decimal("0.822"))
+        q2 = cap.quotes((SZ_158_ETF,), END, fields=("book", "upper_limit", "lower_limit"))[SZ_158_ETF]
+        assert isinstance(q2, Quote) and (q2.upper_limit, q2.lower_limit) == (Decimal("1.235"), Decimal("0.822"))
         assert q2.problems == ()
         assert client.limits.scan_special.call_count == 1
 
-        batch = cap.quote_many((SZ_159_ETF, SZ_158_ETF), END, fields=("last", "upper_limit", "lower_limit"))
+        batch = cap.quotes((SZ_159_ETF, SZ_158_ETF), END, fields=("last", "upper_limit", "lower_limit"))
         b1 = batch[SZ_159_ETF]
         b2 = batch[SZ_158_ETF]
         assert isinstance(b1, Quote) and (b1.upper_limit, b1.lower_limit) == (Decimal("2.400"), Decimal("1.600"))
@@ -957,7 +1010,10 @@ def test_etf_quote_prefers_special_limits_table_quantizes_float32_and_caches_per
         client.limits.scan_special.return_value = [
             SpecialLimitRecord("sz", 0, 159915, "159915", 2.5200000953674316, 1.680000023841858)
         ]
-        next_day = cap.quote(SZ_159_ETF, clock.at + timedelta(minutes=1))
+        next_day = cap.quotes(
+            (SZ_159_ETF,), clock.at + timedelta(minutes=1), fields=("book", "upper_limit", "lower_limit")
+        )[SZ_159_ETF]
+        assert isinstance(next_day, Quote)
         assert (next_day.upper_limit, next_day.lower_limit) == (Decimal("2.520"), Decimal("1.680"))
         assert client.limits.scan_special.call_count == 2
     finally:
@@ -986,7 +1042,8 @@ def test_etf_special_limit_invalid_prices_yield_none(raw_up: float, raw_down: fl
     )
     plugin, cap = open_capability(Clock(), client)
     try:
-        quote = cap.quote(SZ_159_ETF, END)
+        quote = cap.quotes((SZ_159_ETF,), END, fields=("book", "upper_limit", "lower_limit"))[SZ_159_ETF]
+        assert isinstance(quote, Quote)
         assert (quote.upper_limit, quote.lower_limit) == (None, None)
         assert quote.problems == ()
     finally:
@@ -1041,7 +1098,8 @@ def test_etf_regular_limits_derive_three_decimal_bounds_or_none(
     )
     plugin, cap = open_capability(Clock(), client)
     try:
-        quote = cap.quote(security, END)
+        quote = cap.quotes((security,), END, fields=("book", "upper_limit", "lower_limit"))[security]
+        assert isinstance(quote, Quote)
         assert (quote.upper_limit, quote.lower_limit) == expected
         assert quote.problems == ()
     finally:
@@ -1056,12 +1114,12 @@ def test_etf_quote_many_reads_special_limits_only_when_limit_fields_requested() 
     client.quotes.get_snapshots.return_value = [_etf_snapshot(SH_STAR_588_ETF, last=1.050, prev=1.000, opening=1.010)]
     plugin, cap = open_capability(Clock(), client)
     try:
-        plain = cap.quote_many((SH_STAR_588_ETF,), END, fields=("last",))[SH_STAR_588_ETF]
+        plain = cap.quotes((SH_STAR_588_ETF,), END, fields=("last",))[SH_STAR_588_ETF]
         assert isinstance(plain, Quote)
         assert (plain.upper_limit, plain.lower_limit) == (None, None)
         client.limits.scan_special.assert_not_called()
 
-        with_limits = cap.quote_many((SH_STAR_588_ETF,), END, fields=("last", "upper_limit"))[SH_STAR_588_ETF]
+        with_limits = cap.quotes((SH_STAR_588_ETF,), END, fields=("last", "upper_limit"))[SH_STAR_588_ETF]
         assert isinstance(with_limits, Quote)
         assert (with_limits.upper_limit, with_limits.lower_limit) == (Decimal("1.200"), Decimal("0.800"))
         assert client.limits.scan_special.call_count == 1
@@ -1094,7 +1152,8 @@ def test_etf_special_limits_outage_attaches_field_problems_without_blocking_quot
     )
     plugin, cap = open_capability(Clock(), client)
     try:
-        single = cap.quote(SH_ETF, END)
+        single = cap.quotes((SH_ETF,), END, fields=("book", "upper_limit", "lower_limit"))[SH_ETF]
+        assert isinstance(single, Quote)
         assert single.last == Decimal("1.234")
         assert single.security.name == "沪深300ETF"
         assert (single.upper_limit, single.lower_limit) == (None, None)
@@ -1103,7 +1162,7 @@ def test_etf_special_limits_outage_attaches_field_problems_without_blocking_quot
             ("read_failed", "lower_limit", SH_ETF),
         }
 
-        batch = cap.quote_many((STOCK, SH_ETF), END, fields=("last", "upper_limit"))
+        batch = cap.quotes((STOCK, SH_ETF), END, fields=("last", "upper_limit"))
         stock_q = batch[STOCK]
         etf_q = batch[SH_ETF]
         assert isinstance(stock_q, Quote) and (stock_q.upper_limit, stock_q.lower_limit) == (
@@ -1136,7 +1195,7 @@ def test_etf_special_limits_timeout_raises_timeout_instead_of_swallowing() -> No
     plugin, cap = open_capability(clock, client)
     try:
         with pytest.raises(Rejected) as caught:
-            cap.quote(SH_ETF, START + timedelta(seconds=5))
+            cap.quotes((SH_ETF,), START + timedelta(seconds=5), fields=("book", "upper_limit", "lower_limit"))
         assert caught.value.problem.code == "timeout"
         client.quotes.get_snapshots.assert_not_called()
     finally:
@@ -1159,7 +1218,7 @@ def test_facts_many_reads_general_blocks_skips_indices_and_merges_industry() -> 
     idx = Security("SH", "000300")
     plugin, cap = open_capability(Clock(), client, belong_board_reader=fake_belong)
     try:
-        res = cap.facts_many(
+        res = cap.facts(
             (STOCK, SH_ETF, SZ_159_ETF, idx),
             END,
             fields=("industry", "blocks"),

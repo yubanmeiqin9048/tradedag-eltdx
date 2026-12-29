@@ -104,7 +104,7 @@ def test_open_auction_unmatched_reads_sell_buy_zero_and_zero_matched_without_req
     clock = Clock(datetime(2026, 11, 20, 9, 25, 30, tzinfo=BEIJING))
     plugin, cap = open_capability(clock, client)
     try:
-        out = cap.quote_many(
+        out = cap.quotes(
             (s_sell, s_buy, s_zero, s_no_match),
             clock.now() + timedelta(seconds=30),
             fields=("last", "auction_unmatched_shares", "auction_unmatched_ratio"),
@@ -165,7 +165,7 @@ def test_open_auction_unmatched_ignores_afternoon_points_and_handles_etf_and_ind
     clock = Clock(datetime(2026, 11, 20, 15, 5, 0, tzinfo=BEIJING))
     plugin, cap = open_capability(clock, client)
     try:
-        out = cap.quote_many(
+        out = cap.quotes(
             (etf, index),
             clock.now() + timedelta(seconds=30),
             fields=("last", "auction_unmatched_shares", "auction_unmatched_ratio"),
@@ -189,7 +189,7 @@ def test_open_auction_unmatched_skips_before_0925_and_when_unrequested() -> None
     early = Clock(datetime(2026, 11, 20, 9, 24, 59, tzinfo=BEIJING))
     plugin, cap = open_capability(early, client)
     try:
-        res_early = cap.quote_many(
+        res_early = cap.quotes(
             (STOCK,),
             early.now() + timedelta(seconds=30),
             fields=("last", "auction_unmatched_shares", "auction_unmatched_ratio"),
@@ -201,7 +201,7 @@ def test_open_auction_unmatched_skips_before_0925_and_when_unrequested() -> None
         client.auctions.series.assert_not_called()
 
         early.at = datetime(2026, 11, 20, 9, 26, 0, tzinfo=BEIJING)
-        res_core = cap.quote_many((STOCK,), early.now() + timedelta(seconds=30), fields=("last",))
+        res_core = cap.quotes((STOCK,), early.now() + timedelta(seconds=30), fields=("last",))
         assert isinstance(res_core[STOCK], Quote)
         client.auctions.series.assert_not_called()
     finally:
@@ -218,7 +218,7 @@ def test_open_auction_unmatched_rejects_stale_day_or_future_points() -> None:
             (_point(time_seconds=9 * 3600 + 24 * 60 + 58, matched_volume=1000, unmatched_signed_raw=-50),),
             trading_date=date(2026, 11, 19),
         )
-        q_wrong_day = cap.quote_many((STOCK,), END, fields=("auction_unmatched_ratio",))[STOCK]
+        q_wrong_day = cap.quotes((STOCK,), END, fields=("auction_unmatched_ratio",))[STOCK]
         assert isinstance(q_wrong_day, Quote)
         assert q_wrong_day.auction_unmatched_ratio is None
         assert q_wrong_day.problems == ()
@@ -231,7 +231,7 @@ def test_open_auction_unmatched_rejects_stale_day_or_future_points() -> None:
             ),
             trading_date=START.date(),
         )
-        q_future = cap.quote_many((STOCK,), END, fields=("auction_unmatched_ratio",))[STOCK]
+        q_future = cap.quotes((STOCK,), END, fields=("auction_unmatched_ratio",))[STOCK]
         assert isinstance(q_future, Quote)
         assert q_future.auction_unmatched_ratio is None
         assert q_future.problems == ()
@@ -242,7 +242,7 @@ def test_open_auction_unmatched_rejects_stale_day_or_future_points() -> None:
             (_point(time_seconds=9 * 3600 + 24 * 60 + 58, matched_volume=1000, unmatched_signed_raw=-50),),
             trading_date=None,
         )
-        q_old_session = cap.quote_many((STOCK,), END, fields=("auction_unmatched_ratio",))[STOCK]
+        q_old_session = cap.quotes((STOCK,), END, fields=("auction_unmatched_ratio",))[STOCK]
         assert isinstance(q_old_session, Quote)
         assert q_old_session.auction_unmatched_ratio is None
         assert q_old_session.problems == ()
@@ -269,7 +269,7 @@ def test_open_auction_unmatched_soft_errors_attach_field_problems_without_breaki
     client.auctions.series.side_effect = series_side_effect
     plugin, cap = open_capability(Clock(), client)
     try:
-        out = cap.quote_many(
+        out = cap.quotes(
             (STOCK, other),
             END,
             fields=("last", "auction_unmatched_shares", "auction_unmatched_ratio"),
@@ -294,7 +294,7 @@ def test_open_auction_unmatched_soft_errors_attach_field_problems_without_breaki
             other,
             (_point(time_seconds=9 * 3600 + 24 * 60 + 58, matched_volume=5000, unmatched_signed_raw=-250),),
         )
-        q_mismatch = cap.quote_many((STOCK,), END, fields=("auction_unmatched_ratio",))[STOCK]
+        q_mismatch = cap.quotes((STOCK,), END, fields=("auction_unmatched_ratio",))[STOCK]
         assert isinstance(q_mismatch, Quote)
         assert {p.field for p in q_mismatch.problems if p.code == "read_failed"} == {"auction_unmatched_ratio"}
     finally:

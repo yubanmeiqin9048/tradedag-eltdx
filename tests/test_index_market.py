@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 from helpers import BEIJING, END, START, STOCK, Clock, open_capability, sdk
-from tradedag_sdk import InputSpec, Quote, Rejected, Security, SecurityFacts
+from tradedag_sdk import History, InputSpec, Problem, Quote, Rejected, Security, SecurityFacts
 
 HS300 = Security("SH", "000300")
 SSEC = Security("SH", "000001")
@@ -36,7 +36,8 @@ def test_index_quote_skips_depth_and_limit_derivation(index_sec: Security) -> No
     ]
     plugin, cap = open_capability(Clock(), client)
     try:
-        quote = cap.quote(index_sec, END)
+        quote = cap.quotes((index_sec,), END, fields=("book", "upper_limit", "lower_limit"))[index_sec]
+        assert isinstance(quote, Quote)
         assert quote.security == index_sec
         assert quote.security.name == "基准指数"
         assert quote.last == Decimal("3900.0")
@@ -61,7 +62,7 @@ def test_quote_many_supports_mixed_ordinary_stocks_and_indices() -> None:
     ]
     plugin, cap = open_capability(Clock(), client)
     try:
-        result = cap.quote_many((STOCK, HS300, CHINEXT), END, fields=("last", "change_pct", "upper_limit"))
+        result = cap.quotes((STOCK, HS300, CHINEXT), END, fields=("last", "change_pct", "upper_limit"))
         stock_quote = result[STOCK]
         assert isinstance(stock_quote, Quote)
         assert stock_quote.upper_limit == Decimal("11.00")
@@ -103,9 +104,10 @@ def test_index_history_reads_bars_cleanly() -> None:
     )
     plugin, cap = open_capability(clock, client)
     try:
-        history = cap.history(
-            HS300, InputSpec("day", "none", False, 5), clock.now(), clock.now() + timedelta(seconds=30)
-        )
+        history = cap.histories(
+            (HS300,), InputSpec("day", "none", False, 5), clock.now(), clock.now() + timedelta(seconds=30)
+        )[HS300]
+        assert isinstance(history, History)
         assert history.security == HS300
         assert len(history.bars) == 5
         assert history.bars[-1].close == Decimal(3840)
@@ -119,7 +121,7 @@ def test_index_facts_many_skips_finance_and_returns_name() -> None:
     client.codes.list.return_value = [SimpleNamespace(exchange="sh", code="000300", name="沪深300", category="index")]
     plugin, cap = open_capability(Clock(), client)
     try:
-        facts = cap.facts_many((HS300,), END, fields=("name", "circulating_shares"))
+        facts = cap.facts((HS300,), END, fields=("name", "circulating_shares"))
         entry = facts[HS300]
         assert isinstance(entry, SecurityFacts)
         assert entry.security.name == "沪深300"
@@ -147,9 +149,8 @@ def test_index_facts_many_skips_finance_and_returns_name() -> None:
 def test_unsupported_non_index_codes_still_rejected(bad: Security) -> None:
     plugin, cap = open_capability(Clock(), sdk())
     try:
-        with pytest.raises(Rejected) as caught:
-            cap.quote(bad, END)
-        assert caught.value.problem.code == "unsupported"
+        entry = cap.quotes((bad,), END, fields=("last",))[bad]
+        assert isinstance(entry, Problem) and entry.code == "unsupported"
     finally:
         plugin.close()
 

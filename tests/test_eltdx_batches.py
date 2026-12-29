@@ -25,7 +25,7 @@ def test_quotes_batch_chunks_at_80_deduplicates_and_avoids_directory_and_depth()
     plugin, cap = open_capability(clock, client)
     try:
         securities = tuple(Security("SZ", f"{i:06d}") for i in range(1, 162))
-        result = cap.quote_many((*securities, securities[0]), END, fields=("last",))
+        result = cap.quotes((*securities, securities[0]), END, fields=("last",))
         assert set(result) == set(securities)
         assert all(isinstance(value, Quote) and value.last == 12 and not value.bids for value in result.values())
         assert [len(call.args[0]) for call in client.quotes.get_snapshots.call_args_list] == [80, 80, 1]
@@ -40,7 +40,7 @@ def test_missing_security_is_retained_without_discarding_valid_batch_members() -
     other = Security("SZ", "000002")
     plugin, cap = open_capability(Clock(), client)
     try:
-        result = cap.quote_many((STOCK, other), END, fields=("last",))
+        result = cap.quotes((STOCK, other), END, fields=("last",))
         assert isinstance(result[STOCK], Quote)
         missing = result[other]
         assert isinstance(missing, Problem) and (missing.code, missing.subject) == ("missing_input", other)
@@ -63,7 +63,7 @@ def test_quote_batch_honors_original_deadline_and_does_not_return_prefix() -> No
     plugin, cap = open_capability(clock, client)
     try:
         with pytest.raises(Rejected) as caught:
-            cap.quote_many(securities, clock.at + timedelta(seconds=5), fields=("last",))
+            cap.quotes(securities, clock.at + timedelta(seconds=5), fields=("last",))
         assert caught.value.problem.code == "timeout" and calls == 2
     finally:
         plugin.close()
@@ -82,7 +82,7 @@ def test_each_quote_batch_records_its_own_receipt_timestamp_without_restamping()
     securities = tuple(Security("SZ", f"{i:06d}") for i in range(1, 162))
     plugin, cap = open_capability(clock, client)
     try:
-        result = cap.quote_many(securities, END, fields=("last",))
+        result = cap.quotes(securities, END, fields=("last",))
         first_quote, last_quote = result[securities[0]], result[securities[-1]]
         assert isinstance(first_quote, Quote) and first_quote.stamp.received_at == received[0]
         assert isinstance(last_quote, Quote) and last_quote.stamp.received_at == received[-1]
@@ -95,12 +95,12 @@ def test_quote_many_reads_limits_only_when_requested_and_attaches_directory_fail
     plugin, cap = open_capability(Clock(), client)
     try:
         request = Security("SZ", "000001", name="旧名称")
-        plain = cap.quote_many((request,), END, fields=("last",))[STOCK]
+        plain = cap.quotes((request,), END, fields=("last",))[STOCK]
         assert isinstance(plain, Quote) and plain.upper_limit is None and plain.book_stamp is None
         assert plain.security.name is None
         client.codes.list.assert_not_called()
 
-        with_limits = cap.quote_many((request,), END, fields=("upper_limit",))[STOCK]
+        with_limits = cap.quotes((request,), END, fields=("upper_limit",))[STOCK]
         assert isinstance(with_limits, Quote) and with_limits.upper_limit == Decimal("8.80")
         assert with_limits.security.name == "普通股"
         client.quotes.get_depth.assert_not_called()
@@ -111,7 +111,7 @@ def test_quote_many_reads_limits_only_when_requested_and_attaches_directory_fail
     broken_client.codes.list.side_effect = OSError("private")
     broken_plugin, broken_cap = open_capability(Clock(), broken_client)
     try:
-        quote = broken_cap.quote_many((STOCK,), END, fields=("upper_limit",))[STOCK]
+        quote = broken_cap.quotes((STOCK,), END, fields=("upper_limit",))[STOCK]
         assert isinstance(quote, Quote)
         assert {p.field for p in quote.problems} == {"upper_limit", "lower_limit"}
         assert all(p.code == "read_failed" for p in quote.problems)
@@ -126,7 +126,7 @@ def test_facts_many_chunks_finance_at_80_and_only_fetches_requested_dependencies
     try:
         request = Security("SZ", "000001", name="旧名称")
         other = Security("SZ", "000002", name="旧名称")
-        names = cap.facts_many((request, other), END, fields=("name",))
+        names = cap.facts((request, other), END, fields=("name",))
         named = names[STOCK]
         assert isinstance(named, SecurityFacts) and named.security.name == "普通股"
         missing = names[other]
@@ -138,7 +138,7 @@ def test_facts_many_chunks_finance_at_80_and_only_fetches_requested_dependencies
         client.corporate.finance_batch.side_effect = lambda codes, **kw: SimpleNamespace(
             records=[_snapshot(code, circulating_shares=100000, total_shares=200000) for code in codes]
         )
-        capital = cap.facts_many(securities, END, fields=("circulating_shares",))
+        capital = cap.facts(securities, END, fields=("circulating_shares",))
         assert all(
             isinstance(entry, SecurityFacts) and entry.circulating_shares == 100000 and entry.security.name is None
             for entry in capital.values()

@@ -61,14 +61,14 @@ from .historical import (
     HistoricalEntityCache,
     Prices,
     block_full_code,
-    has_preceding_morning_close,
     index_batch_blocks,
+    make_bar,
     read_capital_changes,
     read_daily_bars_range,
     read_historical_day_facts,
     read_historical_trades,
+    read_histories,
     read_intraday_bars,
-    read_intraday_bars_many,
     select_final_morning_auction_point,
 )
 from .historical import (
@@ -121,6 +121,22 @@ _MAC_BATCH_SIZE = 80
 _T0_TAG_BIT = 0x80000
 _STAR_ETF_CODE_PREFIXES = ("588", "589")
 _UNPRICED_NAME_PREFIXES = ("N", "C", "S")
+
+
+def _partition_supported(
+    securities: tuple[Security, ...],
+) -> tuple[tuple[Security, ...], dict[Security, Problem]]:
+    unique = tuple(dict.fromkeys(Security(sec.market, sec.code) for sec in securities))
+    supported: list[Security] = []
+    rejected: dict[Security, Problem] = {}
+    for sec in unique:
+        try:
+            market_symbol(sec)
+        except Rejected as exc:
+            rejected[sec] = replace(exc.problem, subject=exc.problem.subject or sec)
+        else:
+            supported.append(sec)
+    return tuple(supported), rejected
 
 
 def _missing(security: Security) -> Problem:
@@ -237,22 +253,6 @@ def _valid_bar(bar: Bar, *, tick: Decimal = _CENT) -> bool:
         and bar.volume_shares.is_finite()
         and bar.volume_shares > 0
         and bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high
-    )
-
-
-def _bar(raw: Any, start: datetime, end: datetime, complete: bool) -> Bar:
-    opening, high, low, close = (number(getattr(raw, k, None), price=True) for k in ("open", "high", "low", "close"))
-    lots = number(getattr(raw, "volume_lots", None))
-    return Bar(
-        start,
-        end,
-        complete,
-        opening,
-        high,
-        low,
-        close,
-        lots * 100 if lots is not None else None,
-        number(getattr(raw, "amount", None)),
     )
 
 
@@ -610,7 +610,7 @@ class EltdxMarketCapability(MarketCapability):
                 if end <= cutoff:
                     if day in bars:
                         raise Rejected(Problem("missing_input", "日线日期重复。", subject=security))
-                    bars[day] = _bar(raw, start, end, True)
+                    bars[day] = make_bar(raw, start, end, True)
             offset += len(page.bars)
             if first in bars or len(page.bars) < count:
                 break
@@ -823,63 +823,34 @@ class EltdxMarketCapability(MarketCapability):
             problem = Problem("missing_input", "正式竞价成交的价量不完整。", subject=security)
         return AuctionResult(security, self._stamp(at), session, price, shares, problem)
 
-    def quote(self, security: Security, deadline: datetime, *, stop: StopSignal | None = None) -> Quote:
-        """
-        原生读取单只证券快照、涨跌停推算与五档盘口，分别保留采集依据。
+    def _ensure_not_stopped_or_expired(self, deadline: datetime, stop: StopSignal | None) -> None:
+        if (stop is not None and stop.is_set()) or deadline <= self.clock.now():
+            raise Rejected(Problem("timeout", "数据读取已截止。"))
 
-        :param security: 目标沪深标的范围证券或参考指数身份。
-        :param deadline: 本次读取的绝对截止时点。
-        :param stop: 可选协作停止信号。
-        :return: 实时报价与五档盘口对象。
-        :raises Rejected: 超时、证券缺失或上游失败时抛出。
-        """
-        code = market_symbol(security)
-        index_mode = is_index_security(security)
-
-        def collect(budget: Budget) -> Quote:
-            day = self.clock.now().astimezone(BEIJING).date()
-            special_limits: dict[Security, Prices] | None = None
+    def _preload_directories(
+        self,
+        securities: tuple[Security, ...],
+        day: date,
+        budget: Budget,
+    ) -> tuple[tuple[Security, ...], dict[Security, Problem]]:
+        directory_ok: list[Security] = []
+        failed: dict[Security, Problem] = {}
+        for sec in securities:
+            budget.remaining()
             try:
-                if index_mode:
-                    try:
-                        info: _DirectoryInfo | None = self._security_info(security, day, budget)
-                    except self._soft_errors:
-                        budget.remaining()
-                        info = None
-                    issues: list[Problem] = []
-                elif is_etf_security(security):
-                    info = self._security_info(security, day, budget)
-                    special_limits, special_failed = self._read_special_limits(day, budget)
-                    issues = _limit_read_problems(security) if special_failed else []
-                else:
-                    info, issues = self._ordinary_quote_directory(security, day, budget)
+                self._security_info(sec, day, budget)
             except _DirectoryInvalid as exc:
-                raise Rejected(exc.problem) from None
-            raw = _one(budget.read(lambda: self._client.quotes.get_snapshots([code])), security)
-            result = self._snapshot(security, raw, info, issues, special_limits=special_limits)
-            if index_mode:
-                return result
-            issues = list(result.problems)
-            try:
-                page = budget.read(lambda: self._client.quotes.get_depth([code]))
-                depth = _one(page.records, security)
-                book = replace(
-                    self._stamp(),
-                    identity_problem="五档行情时刻无交易日期且仅在盘口变动时更新，无可靠市场时间或序号。",
-                )
-                bids, asks = _levels(depth.buy_levels), _levels(depth.sell_levels)
-            except self._soft_errors:
-                budget.remaining()
-                bids, asks, book = (), (), None
-                issues.extend(
-                    Problem("read_failed", "五档盘口不可用。", subject=security, field=field)
-                    for field in ("bids", "asks")
-                )
-            return replace(result, bids=bids, asks=asks, book_stamp=book, problems=tuple(issues))
+                failed[sec] = exc.problem
+            except Rejected as exc:
+                if exc.problem.code in ("missing_input", "unsupported"):
+                    failed[sec] = exc.problem
+                else:
+                    raise
+            else:
+                directory_ok.append(sec)
+        return tuple(directory_ok), failed
 
-        return self._slot.run(deadline, collect, stop=stop)
-
-    def quote_many(
+    def quotes(
         self,
         securities: tuple[Security, ...],
         deadline: datetime,
@@ -888,39 +859,42 @@ class EltdxMarketCapability(MarketCapability):
         stop: StopSignal | None = None,
     ) -> dict[Security, Quote | Problem]:
         """
-        按每批最多 80 只证券批量读取快照，不读五档；请求字段包含 `"iopv"` 时按需批量读取在围场内 ETF 的实时参考净值，
-        包含 `"auction_unmatched_shares"` 或 `"auction_unmatched_ratio"` 时于 09:25 后按需读取开盘集合竞价末点未匹配净量与未匹配比。
-        单个证券缺失逐项返回 `Problem("missing_input")`，`upper_limit`/`lower_limit`/`iopv`/开盘竞价未匹配字段读取失败时
-        保留其余报价字段并附加字段级 `Problem("read_failed", field=...)`；公共读取失败或超时抛 Rejected。
-
-        :param securities: 目标证券元组。
-        :param deadline: 本次读取的绝对截止时点。
-        :param fields: 因子依赖的报价字段集合。
-        :param stop: 可选协作停止信号。
-        :return: 每只请求证券对应的 Quote 或 Problem。
-        :raises Rejected: 公共读取失败或超时时抛出。
+        按每批最多 80 只证券批量读取实时快照；请求字段含 `"book"` 时同步读取非指数标的五档盘口与涨跌停边界，
+        含 `"iopv"` 时按需批量读取在围场内 ETF 的实时参考净值，含 `"main_net_inflow"` 时于 09:30 后批量读取当日资金流，
+        含 `"auction_unmatched_shares"` 或 `"auction_unmatched_ratio"` 时于 09:25 后按需读取开盘集合竞价末点未匹配数据。
+        成员级缺失、不支持或字段软失败隔离为 `Problem`，公共读取失败或超时抛 Rejected。
         """
-        securities = tuple(dict.fromkeys(securities))
-        for security in securities:
-            market_symbol(security)
-        if not securities:
-            return {}
-        limits = bool(set(fields) & _LIMIT_FIELDS)
-        need_iopv = "iopv" in fields
-        unmatched_fields = _AUCTION_UNMATCHED_FIELDS.intersection(fields)
+        supported, rejected = _partition_supported(securities)
+        if not supported:
+            if securities:
+                self._ensure_not_stopped_or_expired(deadline, stop)
+            return dict(rejected)
+        field_set = set(fields)
+        limits = bool(field_set & _LIMIT_FIELDS)
+        need_book = "book" in field_set
+        need_limits = limits or need_book
+        need_iopv = "iopv" in field_set
+        unmatched_fields = _AUCTION_UNMATCHED_FIELDS.intersection(field_set)
 
         def collect(budget: Budget) -> dict[Security, Quote | Problem]:
             day = self.clock.now().astimezone(BEIJING).date()
-            result: dict[Security, Quote | Problem] = {}
-            for offset in range(0, len(securities), 80):
-                batch = securities[offset : offset + 80]
+            result: dict[Security, Quote | Problem] = dict(rejected)
+            for offset in range(0, len(supported), 80):
+                batch = supported[offset : offset + 80]
                 names: dict[Security, tuple[_DirectoryInfo | None, list[Problem]]] = {}
                 valid_batch: list[Security] = []
                 for security in batch:
                     try:
                         if is_etf_security(security):
                             names[security] = (self._security_info(security, day, budget), [])
-                        elif limits and not is_index_security(security):
+                        elif is_index_security(security):
+                            if need_book:
+                                try:
+                                    names[security] = (self._security_info(security, day, budget), [])
+                                except self._soft_errors:
+                                    budget.remaining()
+                                    names[security] = (None, [])
+                        elif need_limits:
                             names[security] = self._ordinary_quote_directory(security, day, budget)
                     except _DirectoryInvalid as exc:
                         result[security] = exc.problem
@@ -930,12 +904,29 @@ class EltdxMarketCapability(MarketCapability):
                     continue
                 special_limits: dict[Security, Prices] | None = None
                 special_failed = False
-                if limits and any(is_etf_security(sec) for sec in valid_batch):
+                if need_limits and any(is_etf_security(sec) for sec in valid_batch):
                     special_limits, special_failed = self._read_special_limits(day, budget)
                 codes = [market_symbol(security) for security in valid_batch]
                 response = budget.read(lambda codes=codes: self._client.quotes.get_snapshots(codes, on_missing="skip"))
                 received_at = self.clock.now()
                 records = _indexed(response)
+                depth_records: dict[Security, Any] = {}
+                book_stamp_base: Stamp | None = None
+                depth_failed = False
+                if need_book:
+                    depth_targets = tuple(sec for sec in valid_batch if sec in records and not is_index_security(sec))
+                    if depth_targets:
+                        depth_codes = [market_symbol(sec) for sec in depth_targets]
+                        try:
+                            depth_page = budget.read(lambda codes=depth_codes: self._client.quotes.get_depth(codes))
+                            depth_records = _indexed(depth_page.records)
+                            book_stamp_base = replace(
+                                self._stamp(),
+                                identity_problem="五档行情时刻无交易日期且仅在盘口变动时更新，无可靠市场时间或序号。",
+                            )
+                        except self._soft_errors:
+                            budget.remaining()
+                            depth_failed = True
                 if need_iopv:
                     etf_targets = tuple(
                         Security(sec.market, sec.code)
@@ -950,7 +941,7 @@ class EltdxMarketCapability(MarketCapability):
                     iopv_targets = set()
                     iopv_map, iopv_failed = {}, False
                 flow_map: dict[str, Any] = {}
-                if "main_net_inflow" in fields and received_at.astimezone(BEIJING).time() >= time(9, 30):
+                if "main_net_inflow" in field_set and received_at.astimezone(BEIJING).time() >= time(9, 30):
                     flow_targets = tuple(sec for sec in valid_batch if sec in records and not is_index_security(sec))
                     if flow_targets:
                         flow_codes = [symbol(sec) for sec in flow_targets]
@@ -967,7 +958,7 @@ class EltdxMarketCapability(MarketCapability):
                         continue
                     info_entry, issues = names.get(security, (None, []))
                     issues = list(issues)
-                    if limits and special_failed and is_etf_security(security):
+                    if need_limits and special_failed and is_etf_security(security):
                         issues.extend(_limit_read_problems(security))
                     iopv_value: Decimal | None = None
                     if security in iopv_targets:
@@ -990,7 +981,33 @@ class EltdxMarketCapability(MarketCapability):
                     if is_index_security(security):
                         result[security] = quote
                         continue
-                    if {"auction_price", "auction_amount"}.intersection(fields) and quote.open is not None:
+                    if need_book:
+                        depth_entry = depth_records.get(security)
+                        if depth_failed or book_stamp_base is None or depth_entry is None:
+                            quote = replace(
+                                quote,
+                                problems=quote.problems
+                                + tuple(
+                                    Problem("read_failed", "五档盘口不可用。", subject=security, field=field)
+                                    for field in ("bids", "asks")
+                                ),
+                            )
+                        else:
+                            try:
+                                bids, asks = _levels(depth_entry.buy_levels), _levels(depth_entry.sell_levels)
+                            except self._soft_errors:
+                                budget.remaining()
+                                quote = replace(
+                                    quote,
+                                    problems=quote.problems
+                                    + tuple(
+                                        Problem("read_failed", "五档盘口不可用。", subject=security, field=field)
+                                        for field in ("bids", "asks")
+                                    ),
+                                )
+                            else:
+                                quote = replace(quote, bids=bids, asks=asks, book_stamp=book_stamp_base)
+                    if {"auction_price", "auction_amount"}.intersection(field_set) and quote.open is not None:
                         final = self._auction(security, day, "open", budget)
                         if final.price == quote.open:
                             quote = replace(
@@ -1014,7 +1031,7 @@ class EltdxMarketCapability(MarketCapability):
                                 auction_unmatched_shares=unmatched_shares,
                                 auction_unmatched_ratio=unmatched_ratio,
                             )
-                    if "main_net_inflow" in fields and received_at.astimezone(BEIJING).time() >= time(9, 30):
+                    if "main_net_inflow" in field_set and received_at.astimezone(BEIJING).time() >= time(9, 30):
                         flow = flow_map.get(symbol(security))
                         if flow is not None:
                             today = next((row for row in flow.records if row.date == day), None)
@@ -1091,71 +1108,6 @@ class EltdxMarketCapability(MarketCapability):
 
     def facts(
         self,
-        security: Security,
-        deadline: datetime,
-        *,
-        financial: bool = False,
-        stop: StopSignal | None = None,
-    ) -> SecurityFacts:
-        """
-        原生读取单只证券目录名称、品种分类、当日回转属性与停牌位，按需附带普通 A 股财务股本及独立采集依据。
-
-        :param security: 目标沪深标的范围证券或参考指数身份。
-        :param deadline: 本次读取的绝对截止时点。
-        :param financial: 为真时对普通 A 股读取流通股本与总股本（股）；场内 ETF 跳过财报查询。
-        :param stop: 可选协作停止信号。
-        :return: 辅助事实对象，未知字段保持 None。
-        :raises Rejected: 超时、证券缺失或上游失败时抛出。
-        """
-        code = market_symbol(security)
-        index_mode = is_index_security(security)
-
-        def collect(budget: Budget) -> SecurityFacts:
-            day = self.clock.now().astimezone(BEIJING).date()
-            try:
-                info = self._security_info(security, day, budget)
-            except _DirectoryInvalid as exc:
-                raise Rejected(exc.problem) from None
-            if index_mode:
-                return _index_facts(replace(security, name=info.name), self._stamp())
-            rows = budget.read(lambda: self._client.quotes.legacy([code]))
-            raw = _one(rows, security) if rows else None
-            bits = getattr(raw, "trading_status_raw", None)
-            evidence = self._stamp(getattr(raw, "source_time", None))
-            ident = Security(security.market, security.code)
-            if info.exchange_traded_etf is True:
-                st: bool | None = False
-                t_plus_zero = self._read_t_plus_zero((ident,), budget).get(ident)
-            elif info.ordinary_a_share is True:
-                st = info.name.upper().startswith(("ST", "*ST", "SST", "S*ST")) if info.name else None
-                t_plus_zero = False
-            else:
-                st = None
-                t_plus_zero = None
-            result = SecurityFacts(
-                replace(security, name=info.name),
-                evidence,
-                info.ordinary_a_share,
-                st,
-                _is_suspended(bits),
-                exchange_traded_etf=info.exchange_traded_etf,
-                t_plus_zero=t_plus_zero,
-            )
-            if financial and not is_etf_security(security):
-                page = budget.read(lambda: self._client.corporate.finance_batch([code]))
-                finance = _one(page.records, security)
-                result = replace(
-                    result,
-                    circulating_shares=number(finance.circulating_shares, price=True),
-                    total_shares=number(finance.total_shares, price=True),
-                    finance_stamp=self._stamp(),
-                )
-            return result
-
-        return self._slot.run(deadline, collect, stop=stop)
-
-    def facts_many(
-        self,
         securities: tuple[Security, ...],
         deadline: datetime,
         *,
@@ -1163,33 +1115,30 @@ class EltdxMarketCapability(MarketCapability):
         stop: StopSignal | None = None,
     ) -> dict[Security, SecurityFacts | Problem]:
         """
-        按每批最多 80 只证券批量读取名称、品种身份、当日回转属性、行业或普通 A 股股本事实；不触发停牌位请求。
-
-        :param securities: 目标证券元组。
-        :param deadline: 本次读取的绝对截止时点。
-        :param fields: 依赖的辅助事实字段名集合。
-        :param stop: 可选协作停止信号。
-        :return: 每只请求证券对应的 SecurityFacts 或 Problem。
-        :raises Rejected: 公共读取失败或超时时抛出。
+        按每批最多 80 只证券批量读取名称、品种身份、当日回转属性、风险警示（`"st"`）、停牌位（`"suspended"`）、
+        行业、所属板块或普通 A 股股本事实；仅请求 `"suspended"` 时调用 `quotes.legacy` 批量查询停牌位并保留来源时间。
+        成员级缺失、不支持或目录无效返回 `Problem`，公共读取失败或超时抛 Rejected。
         """
-        securities = tuple(dict.fromkeys(Security(sec.market, sec.code) for sec in securities))
-        for security in securities:
-            market_symbol(security)
-        if not securities:
-            return {}
+        supported, rejected = _partition_supported(securities)
+        if not supported:
+            if securities:
+                self._ensure_not_stopped_or_expired(deadline, stop)
+            return dict(rejected)
         field_set = set(fields)
         financial = bool(field_set & _FINANCE_FIELDS)
-        need_directory = bool(field_set & _DIRECTORY_INFO_FIELDS)
+        need_st = "st" in field_set
+        need_suspended = "suspended" in field_set
+        need_directory = bool(field_set & _DIRECTORY_INFO_FIELDS) or need_st
         need_t0 = "t_plus_zero" in field_set
         need_industry = "industry" in field_set
         need_blocks = "blocks" in field_set
 
         def collect(budget: Budget) -> dict[Security, SecurityFacts | Problem]:
             day = self.clock.now().astimezone(BEIJING).date()
-            result: dict[Security, SecurityFacts | Problem] = {}
+            result: dict[Security, SecurityFacts | Problem] = dict(rejected)
             if financial:
-                stock_securities = tuple(sec for sec in securities if is_ordinary_stock(sec))
-                for security in securities:
+                stock_securities = tuple(sec for sec in supported if is_ordinary_stock(sec))
+                for security in supported:
                     if is_index_security(security):
                         result[security] = _index_facts(security, self._stamp())
                     elif not is_ordinary_stock(security):
@@ -1219,7 +1168,7 @@ class EltdxMarketCapability(MarketCapability):
                             listing_date=_date_value(getattr(raw, "ipo_date", None)),
                         )
             else:
-                for security in securities:
+                for security in supported:
                     if is_index_security(security):
                         result[security] = _index_facts(security, self._stamp())
                     else:
@@ -1244,13 +1193,19 @@ class EltdxMarketCapability(MarketCapability):
                             t_plus_zero=None,
                         )
                     else:
+                        if info.exchange_traded_etf is True:
+                            st: bool | None = False
+                        elif need_st and info.ordinary_a_share is True:
+                            st = info.name.upper().startswith(("ST", "*ST", "SST", "S*ST")) if info.name else None
+                        else:
+                            st = entry.st
                         result[security] = replace(
                             entry,
                             stamp=self._stamp(),
                             security=replace(security, name=info.name),
                             ordinary_a_share=info.ordinary_a_share,
                             exchange_traded_etf=info.exchange_traded_etf,
-                            st=False if info.exchange_traded_etf is True else entry.st,
+                            st=st,
                             t_plus_zero=False if info.ordinary_a_share is True else None,
                         )
                 if need_t0:
@@ -1265,6 +1220,27 @@ class EltdxMarketCapability(MarketCapability):
                             entry = result[sec]
                             if isinstance(entry, SecurityFacts):
                                 result[sec] = replace(entry, stamp=self._stamp(), t_plus_zero=t0_map.get(sec))
+            if need_suspended:
+                suspend_targets = tuple(
+                    sec
+                    for sec, entry in result.items()
+                    if isinstance(entry, SecurityFacts) and not is_index_security(sec)
+                )
+                for offset in range(0, len(suspend_targets), 80):
+                    batch = suspend_targets[offset : offset + 80]
+                    codes = [symbol(sec) for sec in batch]
+                    rows = budget.read(lambda codes=codes: self._client.quotes.legacy(codes))
+                    legacy_records = _indexed(rows) if rows else {}
+                    for sec in batch:
+                        entry = result[sec]
+                        if not isinstance(entry, SecurityFacts):
+                            continue
+                        raw = legacy_records.get(sec)
+                        if raw is None:
+                            continue
+                        bits = getattr(raw, "trading_status_raw", None)
+                        evidence = self._stamp(getattr(raw, "source_time", None))
+                        result[sec] = replace(entry, stamp=evidence, suspended=_is_suspended(bits))
             if need_industry:
                 for security, entry in list(result.items()):
                     if not isinstance(entry, SecurityFacts) or not is_ordinary_stock(security):
@@ -1308,72 +1284,42 @@ class EltdxMarketCapability(MarketCapability):
 
         return self._slot.run(deadline, collect, stop=stop)
 
-    def history(
+    def histories(
         self,
-        security: Security,
+        securities: tuple[Security, ...],
         spec: InputSpec,
         as_of: datetime,
         deadline: datetime,
         *,
         stop: StopSignal | None = None,
-    ) -> History:
+    ) -> dict[Security, History | Problem]:
         """
-        按每页最多 800 根分页读取实际 K 线，空页表示取尽并抛 `history_short`；保留进行中 K 线首页采集时点。
-
-        :param security: 目标沪深标的范围证券或参考指数身份。
-        :param spec: 周期、复权、是否含进行中 K 线及窗口根数。
-        :param as_of: 历史窗口截止时刻。
-        :param deadline: 本次读取的绝对截止时点。
-        :param stop: 可选协作停止信号。
-        :return: 按时间升序排列的 History。
-        :raises Rejected: 根数不足、超时或上游失败时抛出。
+        按 offset 与请求根数分组批量分页读取实际 K 线，空页不足 `spec.window` 返回成员级 `Problem("history_short")`；
+        保留进行中 K 线首页采集时点与午休 13:00 别名兼容，公共读取失败或超时抛 Rejected。
         """
-        code = market_symbol(security)
-        as_of_bj = as_of.astimezone(BEIJING)
+        supported, rejected = _partition_supported(securities)
+        if not supported:
+            if securities:
+                self._ensure_not_stopped_or_expired(deadline, stop)
+            return dict(rejected)
 
-        def collect(budget: Budget) -> History:
-            rows: list[Bar] = []
-            offset = 0
-            live_stamp: Stamp | None = None
-            target = spec.window
-            while len(rows) < target:
-                count = min(800, target - len(rows)) if not offset or rows else 800
-                page = budget.read(
-                    lambda start=offset, n=count: self._client.bars.get(
-                        code,
-                        period=spec.period,
-                        adjust=_ADJUST[spec.adjustment],
-                        start=start,
-                        count=n,
-                        all_pages=False,
-                        bar_time="start",
-                    )
+        def collect(budget: Budget) -> dict[Security, History | Problem]:
+            result: dict[Security, History | Problem] = dict(rejected)
+            result.update(
+                read_histories(
+                    self._client,
+                    securities=supported,
+                    spec=spec,
+                    adjust=_ADJUST[spec.adjustment],
+                    as_of=as_of,
+                    now_fn=self.clock.now,
+                    stamp_factory=self._stamp,
+                    budget=budget,
+                    transport_errors=self._errors.transport_errors,
+                    soft_errors=self._historical_soft_errors,
                 )
-                received = self._stamp()
-                check_identity(page, security)
-                if not page.bars:
-                    raise Rejected(Problem("history_short", "实际 K 线根数不足。", subject=security))
-                page_now_bj = received.received_at.astimezone(BEIJING)
-                preceded_by_morning_close = offset == 0 and has_preceding_morning_close(page.bars)
-                for idx, raw in enumerate(reversed(page.bars)):
-                    start, end = _interval(
-                        raw,
-                        spec.period,
-                        now_bj=page_now_bj,
-                        is_latest=(offset == 0 and idx == 0),
-                        preceded_by_morning_close=preceded_by_morning_close,
-                    )
-                    complete = end <= as_of_bj
-                    if complete or (spec.include_in_progress and start <= as_of_bj < end and self.clock.now() < end):
-                        if not complete:
-                            live_stamp = received
-                        rows.append(_bar(raw, start, end, complete))
-                        if len(rows) == target:
-                            break
-                offset += len(page.bars)
-            evidence = live_stamp or self._stamp()
-            rows.reverse()
-            return History(Security(security.market, security.code), spec, evidence, tuple(rows))
+            )
+            return result
 
         return self._slot.run(deadline, collect, stop=stop)
 
@@ -1386,37 +1332,6 @@ class EltdxMarketCapability(MarketCapability):
 
     def intraday_bars(
         self,
-        security: Security,
-        trading_date: date,
-        deadline: datetime,
-        *,
-        stop: StopSignal | None = None,
-    ) -> HistoricalIntraday:
-        """
-        读取指定证券单个历史交易日的升序 1 分钟序列；完整落在近期 1 分钟窗口内时优先读取原生 OHLC K 线，
-        跨出滚动窗口或触及窗口最旧边界时自动回退至按日 240 点历史分时接口，停牌或无成交日返回合法空序列。
-
-        :raises Rejected: 超时、日期不符、证券不受支持或上游失败时抛出。
-        """
-        code = market_symbol(security)
-        ident = Security(security.market, security.code)
-
-        def collect(budget: Budget) -> HistoricalIntraday:
-            self._preload_directory(ident, budget)
-            return read_intraday_bars(
-                self._client,
-                security=ident,
-                code=code,
-                trading_date=trading_date,
-                now_bj=self.clock.now().astimezone(BEIJING),
-                stamp_factory=self._stamp,
-                budget=budget,
-            )
-
-        return self._slot.run(deadline, collect, stop=stop)
-
-    def intraday_bars_many(
-        self,
         securities: tuple[Security, ...],
         trading_date: date,
         deadline: datetime,
@@ -1424,37 +1339,26 @@ class EltdxMarketCapability(MarketCapability):
         stop: StopSignal | None = None,
     ) -> dict[Security, HistoricalIntraday | Problem]:
         """
-        批量读取指定历史交易日的升序 1 分钟序列，序列口径与 `intraday_bars` 完全一致。
-        外层仍在单一请求槽内执行，内部使用上游原生批量接口并发拉取分页与分时序列。
+        批量读取指定历史交易日的升序 1 分钟序列；完整落在近期 1 分钟窗口内时优先读取原生 OHLC K 线，
+        跨出滚动窗口或触及窗口最旧边界时自动回退至按日 240 点历史分时接口，停牌或无成交日返回合法空序列。
+        成员级目录无效或解析失败返回 `Problem`，公共故障或超时抛 Rejected。
         """
-        unique = tuple(dict.fromkeys(Security(sec.market, sec.code) for sec in securities))
-        for security in unique:
-            market_symbol(security)
-        if not unique:
-            return {}
+        supported, rejected = _partition_supported(securities)
+        if not supported:
+            if securities:
+                self._ensure_not_stopped_or_expired(deadline, stop)
+            return dict(rejected)
 
         def collect(budget: Budget) -> dict[Security, HistoricalIntraday | Problem]:
             day = self.clock.now().astimezone(BEIJING).date()
-            directory_ok: list[Security] = []
-            result: dict[Security, HistoricalIntraday | Problem] = {}
-            for sec in unique:
-                budget.remaining()
-                try:
-                    self._security_info(sec, day, budget)
-                except _DirectoryInvalid as exc:
-                    result[sec] = exc.problem
-                except Rejected as exc:
-                    if exc.problem.code in ("missing_input", "unsupported"):
-                        result[sec] = exc.problem
-                    else:
-                        raise
-                else:
-                    directory_ok.append(sec)
+            result: dict[Security, HistoricalIntraday | Problem] = dict(rejected)
+            directory_ok, dir_failed = self._preload_directories(supported, day, budget)
+            result.update(dir_failed)
             if directory_ok:
                 result.update(
-                    read_intraday_bars_many(
+                    read_intraday_bars(
                         self._client,
-                        securities=tuple(directory_ok),
+                        securities=directory_ok,
                         trading_date=trading_date,
                         now_bj=self.clock.now().astimezone(BEIJING),
                         stamp_factory=self._stamp,
@@ -1469,70 +1373,80 @@ class EltdxMarketCapability(MarketCapability):
 
     def daily_bars_range(
         self,
-        security: Security,
+        securities: tuple[Security, ...],
         start_date: date,
         end_date: date,
         deadline: datetime,
         *,
         stop: StopSignal | None = None,
-    ) -> HistoricalDailyBars:
+    ) -> dict[Security, HistoricalDailyBars | Problem]:
         """
-        分页读取指定证券在 `[start_date, end_date]` 闭区间的不复权历史日线，升序返回；
-        普通 A 股无在市日线时分页回退读取退市证券历史日线，非退市软缺失返回空序列且 `delisted=False`。
-
-        :raises Rejected: 区间非法、超时、证券不受支持或上游失败时抛出。
+        批量分页读取 `[start_date, end_date]` 闭区间不复权历史日线，升序返回；
+        普通 A 股无在市日线时批量分页回退读取退市证券历史日线，非退市软缺失返回空序列且 `delisted=False`。
+        区间非法、公共故障或超时整体抛 Rejected，成员级故障以 `Problem` 返回。
         """
-        code = market_symbol(security)
-        ident = Security(security.market, security.code)
         if start_date > end_date:
-            raise Rejected(Problem("invalid", "历史日线起止日期无效。", subject=ident))
+            raise Rejected(Problem("invalid", "历史日线起止日期无效。"))
+        supported, rejected = _partition_supported(securities)
+        if not supported:
+            if securities:
+                self._ensure_not_stopped_or_expired(deadline, stop)
+            return dict(rejected)
 
-        def collect(budget: Budget) -> HistoricalDailyBars:
-            self._preload_directory(ident, budget)
-            return read_daily_bars_range(
-                self._client,
-                security=ident,
-                code=code,
-                start_date=start_date,
-                end_date=end_date,
-                stamp_factory=self._stamp,
-                budget=budget,
-                transport_errors=self._errors.transport_errors,
-                soft_errors=self._historical_soft_errors,
-            )
+        def collect(budget: Budget) -> dict[Security, HistoricalDailyBars | Problem]:
+            day = self.clock.now().astimezone(BEIJING).date()
+            result: dict[Security, HistoricalDailyBars | Problem] = dict(rejected)
+            directory_ok, dir_failed = self._preload_directories(supported, day, budget)
+            result.update(dir_failed)
+            if directory_ok:
+                result.update(
+                    read_daily_bars_range(
+                        self._client,
+                        securities=directory_ok,
+                        start_date=start_date,
+                        end_date=end_date,
+                        stamp_factory=self._stamp,
+                        budget=budget,
+                        transport_errors=self._errors.transport_errors,
+                        soft_errors=self._historical_soft_errors,
+                    )
+                )
+            return result
 
         return self._slot.run(deadline, collect, stop=stop)
 
     def capital_changes(
         self,
-        security: Security,
+        securities: tuple[Security, ...],
         deadline: datetime,
         *,
         stop: StopSignal | None = None,
-    ) -> CapitalChanges:
+    ) -> dict[Security, CapitalChanges | Problem]:
         """
-        读取指定证券按生效除权日升序排列的除权除息与股本变动记录；参考指数直接返回空集合。
-
-        :raises Rejected: 超时、证券不受支持或上游失败时抛出。
+        批量读取按生效除权日升序排列的除权除息与股本变动记录；参考指数直接返回空集合，
+        成员级不支持或读取解析失败以 `Problem` 返回，公共故障或超时抛 Rejected。
         """
-        code = market_symbol(security)
-        ident = Security(security.market, security.code)
-        if is_index_security(ident):
-            if (stop is not None and stop.is_set()) or deadline <= self.clock.now():
-                raise Rejected(Problem("timeout", "数据读取已截止。"))
-            return CapitalChanges(ident, self._stamp(), ())
+        supported, rejected = _partition_supported(securities)
+        if not supported:
+            if securities:
+                self._ensure_not_stopped_or_expired(deadline, stop)
+            return dict(rejected)
 
-        return self._slot.run(
-            deadline,
-            lambda budget: read_capital_changes(
-                self._client,
-                security=ident,
-                code=code,
-                stamp_factory=self._stamp,
-                budget=budget,
-            ),
-            stop=stop,
-        )
+        def collect(budget: Budget) -> dict[Security, CapitalChanges | Problem]:
+            result: dict[Security, CapitalChanges | Problem] = dict(rejected)
+            result.update(
+                read_capital_changes(
+                    self._client,
+                    securities=supported,
+                    stamp_factory=self._stamp,
+                    budget=budget,
+                    transport_errors=self._errors.transport_errors,
+                    soft_errors=self._historical_soft_errors,
+                )
+            )
+            return result
+
+        return self._slot.run(deadline, collect, stop=stop)
 
     def historical_trades(
         self,
