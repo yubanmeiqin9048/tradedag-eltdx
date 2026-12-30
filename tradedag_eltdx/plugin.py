@@ -1,4 +1,5 @@
 import re
+from collections.abc import Callable
 from typing import Any
 
 from tradedag_sdk import (
@@ -16,7 +17,7 @@ from .reader import (
     native_mac_reader,
 )
 from .sources import EltdxSourcesCapability, native_board_reader
-from .transport import RequestSlot, load_eltdx_errors, native_client
+from .transport import ClientSession, RequestSlot, load_eltdx_errors, native_client
 
 _ENDPOINT_PATTERN = re.compile(r"[a-zA-Z0-9.-]+:([0-9]{1,5})")
 _BOARD_CODE_PATTERN = re.compile(r"[0-9]{6}")
@@ -41,14 +42,16 @@ class EltdxPlugin(Plugin):
         context: PluginContext,
         *,
         client: Any = None,
+        client_factory: Callable[[], Any] | None = None,
         mac_reader: MacQuoteReader | None = None,
         belong_board_reader: BelongBoardReader | None = None,
     ) -> None:
         super().__init__(config, context)
         self._injected_client = client
+        self._injected_client_factory = client_factory
         self._injected_mac_reader = mac_reader
         self._injected_belong_board_reader = belong_board_reader
-        self._client: Any = None
+        self._session: ClientSession | None = None
         self._slot: RequestSlot | None = None
         self._market: EltdxMarketCapability | None = None
         self._sources: EltdxSourcesCapability | None = None
@@ -103,16 +106,33 @@ class EltdxPlugin(Plugin):
 
     def start(self) -> None:
         """
-        惰性导入 SDK，构造客户端、共享请求槽和能力对象。重复调用幂等。
+        惰性导入 SDK，构造托管客户端会话、共享请求槽和能力对象。重复调用幂等。
         """
         if self._sources is not None:
             return
         endpoint = str(self.config.get("endpoint", ""))
-        client = native_client(endpoint) if self._injected_client is None else self._injected_client
-        self._client = client
-        errors = load_eltdx_errors(required=self._injected_client is None)
+        use_native = self._injected_client is None and self._injected_client_factory is None
+        errors = load_eltdx_errors(required=use_native)
+        if self._injected_client_factory is not None:
+            factory = self._injected_client_factory
+            session = ClientSession(factory, initial=factory(), errors=errors, recyclable=True)
+        elif self._injected_client is not None:
+            injected = self._injected_client
+            session = ClientSession(lambda: injected, initial=injected, errors=errors, recyclable=False)
+        else:
+
+            def build_native_client() -> Any:
+                return native_client(endpoint)
+
+            session = ClientSession(
+                build_native_client,
+                initial=build_native_client(),
+                errors=errors,
+                recyclable=True,
+            )
+        self._session = session
         clock = self.context.clock
-        self._slot = RequestSlot(clock, errors=errors)
+        self._slot = RequestSlot(clock, errors=errors, session=session)
         mac_reader = native_mac_reader() if self._injected_mac_reader is None else self._injected_mac_reader
         belong_board_reader = (
             native_belong_board_reader()
@@ -121,7 +141,6 @@ class EltdxPlugin(Plugin):
         )
         self._market = EltdxMarketCapability(
             clock,
-            client=client,
             source=PLUGIN_ID,
             errors=errors,
             slot=self._slot,
@@ -132,7 +151,6 @@ class EltdxPlugin(Plugin):
         boards = tuple(board_codes.split(",")) if board_codes else ()
         self._sources = EltdxSourcesCapability(
             clock,
-            client=client,
             slot=self._slot,
             board_codes=boards,
             board_reader=native_board_reader() if boards else None,
@@ -153,17 +171,17 @@ class EltdxPlugin(Plugin):
 
     def close(self) -> None:
         """
-        排空内部请求槽工作线程并关闭底层客户端；重复调用安全幂等。
+        排空内部请求槽工作线程并安全关闭托管客户端；重复调用安全幂等。
         """
         slot = self._slot
-        client = self._client
+        session = self._session
         self._market = None
         self._sources = None
         self._slot = None
-        self._client = None
+        self._session = None
         try:
             if slot is not None:
                 slot.drain()
         finally:
-            if client is not None and hasattr(client, "close"):
-                client.close()
+            if session is not None:
+                session.close()

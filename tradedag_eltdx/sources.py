@@ -2,7 +2,7 @@ from collections.abc import Callable
 from datetime import date, datetime
 from itertools import cycle
 from struct import unpack_from
-from typing import Any, Literal
+from typing import Literal
 
 from tradedag_sdk import Clock, Problem, Rejected, Security, etf_market_for, market_for, stock_market_for
 from tradedag_sdk.sources import (
@@ -14,7 +14,7 @@ from tradedag_sdk.sources import (
     StopSignal,
 )
 
-from .transport import Budget, RequestSlot
+from .transport import REQUEST_TIMEOUT, Budget, RequestSlot
 from .values import BEIJING
 
 _ALL_A_SHARES = SourceStrategy("all_a_shares", "全市场（沪深普通 A 股）", point_in_time=False)
@@ -53,7 +53,7 @@ def native_board_reader() -> BoardReader:
             members: list[Security] = []
             seen: set[tuple[int, str]] = set()
             total = None
-            with MacConnection(next(hosts), MAC_PORT, min(4.0, budget.remaining())) as connection:
+            with MacConnection(next(hosts), MAC_PORT, min(REQUEST_TIMEOUT, budget.remaining())) as connection:
                 while total is None or len(seen) < total:
                     budget.remaining()
                     command = BoardPage(protocol_code, SortType.CODE, len(seen), _BOARD_PAGE_SIZE, SortOrder.ASC)
@@ -82,13 +82,11 @@ class EltdxSourcesCapability(SourcesCapability):
         self,
         clock: Clock,
         *,
-        client: Any,
         slot: RequestSlot,
         board_codes: tuple[str, ...],
         board_reader: BoardReader | None,
     ) -> None:
         self._clock = clock
-        self._client = client
         self._slot = slot
         self._boards = {f"board:{code}": code for code in board_codes}
         self._strategies = (
@@ -116,14 +114,14 @@ class EltdxSourcesCapability(SourcesCapability):
     ) -> tuple[Security, ...]:
         members: list[Security] = []
         for exchange in ("sh", "sz"):
-            total = budget.read(lambda exchange=exchange: self._client.codes.count(exchange))
+            total = budget.call(lambda client, exchange=exchange: client.codes.count(exchange))
             if type(total) is not int or total <= 0:
                 raise ValueError("证券代码表总数无效。")
             seen: set[str] = set()
             while len(seen) < total:
                 offset = len(seen)
-                rows = budget.read(
-                    lambda exchange=exchange, offset=offset: self._client.codes.list(
+                rows = budget.call(
+                    lambda client, exchange=exchange, offset=offset: client.codes.list(
                         exchange, start=offset, limit=_CODE_PAGE_SIZE
                     )
                 )

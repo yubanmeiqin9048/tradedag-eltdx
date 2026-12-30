@@ -1,4 +1,5 @@
 import importlib
+import time as pytime
 from datetime import date, timedelta
 from decimal import Decimal
 from threading import Event, Thread, get_ident
@@ -673,14 +674,21 @@ def test_native_client_uses_upstream_native_transport_with_configured_hosts() ->
     transport = load_transport_module()
     eltdx_transport = importlib.import_module("eltdx.transport")
 
-    for server, expected_hosts in (
-        ("127.0.0.1:7709", ("127.0.0.1:7709",)),
-        ("", None),
+    for server, expected_hosts, expected_servers, expected_pool in (
+        ("127.0.0.1:7709", ("127.0.0.1:7709",), 1, 2),
+        ("", None, 2, 4),
     ):
         client = transport.native_client(server)
         try:
             assert type(client.transport) is eltdx_transport.PooledSocketTransport
             assert client.quotes._native_services is True
+            assert client.transport.server_count == expected_servers
+            assert client.transport.connections_per_server == 2
+            assert client.transport.pool_size == expected_pool
+            assert client.transport.diagnostics.max_connections_per_host == 2
+            assert client.transport.heartbeat_interval == 30.0
+            assert client.timeout == 8.0
+            assert client.probe_hosts is False
             if expected_hosts is not None:
                 assert client.transport.hosts == expected_hosts
         finally:
@@ -911,3 +919,224 @@ def test_facts_batches_st_and_suspended_only_when_requested() -> None:
         assert (f_index.st, f_index.suspended) == (False, None)
     finally:
         plugin.close()
+
+
+def test_failed_main_pool_recycles_client_and_retries_successfully(caplog: pytest.LogCaptureFixture) -> None:
+    from eltdx.exceptions import ConnectionClosedError, ResponseTimeoutError
+
+    first = sdk()
+    second = sdk()
+    first.transport = Row(diagnostics=Row(state=Row(name="RUNNING")))
+    second.transport = Row(diagnostics=Row(state=Row(name="RUNNING")))
+    first.close.side_effect = ResponseTimeoutError("fatal timeout detail")
+
+    def fail_and_poison(_codes: list[str], **_kwargs: object) -> object:
+        first.transport.diagnostics.state = Row(name="FAILED")
+        raise ConnectionClosedError("7709 Engine close has linearized")
+
+    first.quotes.get_snapshots.side_effect = fail_and_poison
+    created = iter([first, second])
+    plugin, cap = open_capability(Clock(), client_factory=lambda: next(created))
+    try:
+        quotes = cap.quotes((STOCK,), END, fields=("last",))
+        first_quote = quotes[STOCK]
+        assert isinstance(first_quote, Quote)
+        assert first_quote.last == Decimal("8.4")
+        first.close.assert_called_once_with()
+        first.money_flow.close.assert_called_once_with()
+        first.auctions._close.assert_called_once_with()
+        assert second.quotes.get_snapshots.call_count == 1
+        assert "eltdx.pool_recycled" in caplog.text
+        assert "eltdx.close_failed" in caplog.text
+        assert "fatal timeout detail" not in caplog.text
+        assert "7709 Engine close has linearized" not in caplog.text
+
+        follow_up = cap.quotes((STOCK,), END, fields=("last",))
+        assert isinstance(follow_up[STOCK], Quote)
+        assert first.quotes.get_snapshots.call_count == 1
+        assert second.quotes.get_snapshots.call_count == 2
+    finally:
+        plugin.close()
+    second.close.assert_called_once_with()
+
+
+def test_daily_price_limits_swallowing_failed_pool_recycles_and_retries() -> None:
+    trading_day = date(2026, 11, 19)
+    first = sdk()
+    second = sdk()
+    third = sdk()
+    for client in (first, second, third):
+        client.transport = Row(diagnostics=Row(state=Row(name="RUNNING")))
+        client.trades.opening_match_history.return_value = None
+        client.auctions.series.return_value = None
+        client.money_flow.daily.return_value = None
+        client.money_flow.history.return_value = None
+
+    def poison_silently(_codes: list[str], *, trade_date: date) -> Row:
+        first.transport.diagnostics.state = Row(name="FAILED")
+        return Row(
+            rows=(
+                Row(
+                    full_code="sz000001",
+                    trade_date=trade_date,
+                    name="平安银行",
+                    limit_status="missing_pre_close",
+                    limit_up_price=None,
+                    limit_down_price=None,
+                ),
+            )
+        )
+
+    first.helpers.daily_price_limits.side_effect = poison_silently
+    second.helpers.daily_price_limits.return_value = Row(
+        rows=(
+            Row(
+                full_code="sz000001",
+                trade_date=trading_day,
+                name="平安银行",
+                limit_status="normal",
+                limit_up_price=11.0,
+                limit_down_price=9.0,
+            ),
+        )
+    )
+    created = iter([first, second, third])
+    plugin, cap = open_capability(Clock(), client_factory=lambda: next(created))
+    try:
+        facts = cap.historical_day_facts((STOCK,), trading_day, END)
+        entry = facts[STOCK]
+        assert not isinstance(entry, Problem)
+        assert entry.upper_limit == Decimal("11.00")
+        assert entry.lower_limit == Decimal("9.00")
+        assert first.helpers.daily_price_limits.call_count == 1
+        assert second.helpers.daily_price_limits.call_count == 1
+        first.close.assert_called_once_with()
+
+        def poison_twice(_codes: list[str], *, trade_date: date) -> Row:
+            second.transport.diagnostics.state = Row(name="FAILED_CLOSED")
+            return Row(rows=())
+
+        def poison_third(_codes: list[str], *, trade_date: date) -> Row:
+            third.transport.diagnostics.state = Row(name="FAILED_CLOSED")
+            return Row(rows=())
+
+        second.helpers.daily_price_limits.side_effect = poison_twice
+        third.helpers.daily_price_limits.side_effect = poison_third
+        with pytest.raises(Rejected) as rejected:
+            cap.historical_day_facts((STOCK,), trading_day, END)
+        assert rejected.value.problem.code == "read_failed"
+    finally:
+        plugin.close()
+
+
+def test_failed_dedicated_subpool_resets_without_rebuilding_main_client() -> None:
+    from eltdx.exceptions import ConnectionClosedError
+
+    client = sdk()
+    client.transport = Row(diagnostics=Row(state=Row(name="RUNNING")))
+    client.auctions._dedicated_transport = Row(diagnostics=Row(state=Row(name="RUNNING")))
+    client.money_flow._dedicated_transport = Row(diagnostics=Row(state=Row(name="RUNNING")))
+    client.money_flow._preferred_transport = None
+    factory_calls = 0
+
+    def factory() -> object:
+        nonlocal factory_calls
+        factory_calls += 1
+        return client
+
+    attempts = 0
+
+    def auction_side_effect(_code: str) -> Row:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            client.auctions._dedicated_transport.diagnostics.state = Row(name="FAILED")
+            raise ConnectionClosedError("auction pool dead")
+        return Row(
+            exchange="sz",
+            code="000001",
+            trading_date=START.date(),
+            points=(Row(time_seconds=9 * 3600 + 25 * 60, unmatched_signed_raw=10, matched_volume=100),),
+        )
+
+    def reset_auction() -> None:
+        client.auctions._dedicated_transport = None
+
+    def reset_money_flow() -> None:
+        client.money_flow._dedicated_transport = None
+        client.money_flow._preferred_transport = None
+
+    client.auctions.series.side_effect = auction_side_effect
+    client.auctions._close.side_effect = reset_auction
+    client.money_flow.close.side_effect = reset_money_flow
+    client.money_flow.daily.side_effect = lambda _code: (
+        setattr(client.money_flow._dedicated_transport.diagnostics, "state", Row(name="FAILED_CLOSED")),
+        Row(full_code="sz000001", records=(Row(date=START.date(), main_net=100.0, source_time=START),)),
+    )[1]
+
+    plugin, cap = open_capability(Clock(), client_factory=factory)
+    try:
+        quote = cap.quotes((STOCK,), END, fields=("last", "auction_unmatched_shares"))[STOCK]
+        assert isinstance(quote, Quote)
+        assert quote.auction_unmatched_shares == Decimal(1000)
+        client.auctions._close.assert_called_once_with()
+        assert factory_calls == 1
+
+        client.money_flow._dedicated_transport = Row(diagnostics=Row(state=Row(name="RUNNING")))
+        client.money_flow.daily.side_effect = None
+        client.money_flow.daily.return_value = Row(
+            full_code="sz000001",
+            records=(Row(date=START.date(), main_net=200.0, source_time=START),),
+        )
+        client.money_flow._dedicated_transport.diagnostics.state = Row(name="FAILED_CLOSED")
+        quote2 = cap.quotes((STOCK,), END, fields=("last", "main_net_inflow"))[STOCK]
+        assert isinstance(quote2, Quote)
+        assert quote2.main_net_inflow == Decimal("200.0")
+        client.money_flow.close.assert_called_once_with()
+        assert factory_calls == 1
+    finally:
+        plugin.close()
+
+
+def test_plugin_close_tolerates_failed_pool_error_and_closes_subpools(caplog: pytest.LogCaptureFixture) -> None:
+    from eltdx.exceptions import ResponseTimeoutError
+
+    client = sdk()
+    client.close.side_effect = ResponseTimeoutError("stored fatal timeout")
+    plugin, _cap = open_capability(Clock(), client)
+    plugin.close()
+    client.close.assert_called_once_with()
+    client.money_flow.close.assert_called_once_with()
+    client.auctions._close.assert_called_once_with()
+    assert "eltdx.close_failed" in caplog.text
+    assert "stored fatal timeout" not in caplog.text
+
+
+def test_request_slot_wakes_promptly_when_stop_signal_is_set() -> None:
+    transport = load_transport_module()
+    clock = Clock()
+    slot = transport.RequestSlot(clock)
+    entered, release, stop = Event(), Event(), Event()
+
+    def slow_work(_budget: object) -> str:
+        entered.set()
+        release.wait(2)
+        return "late"
+
+    def trigger_stop() -> None:
+        assert entered.wait(2)
+        stop.set()
+
+    stopper = Thread(target=trigger_stop)
+    stopper.start()
+    started = pytime.monotonic()
+    try:
+        with pytest.raises(Rejected) as caught:
+            slot.run(START + timedelta(seconds=30), slow_work, stop=stop)
+        elapsed = pytime.monotonic() - started
+        assert caught.value.problem.code == "timeout"
+        assert elapsed < 1.0
+    finally:
+        release.set()
+        stopper.join(timeout=2)
+        slot.drain()

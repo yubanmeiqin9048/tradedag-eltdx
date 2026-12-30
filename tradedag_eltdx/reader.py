@@ -88,7 +88,7 @@ from .historical import (
 from .historical import (
     quantize as _quantize,
 )
-from .transport import Budget, EltdxErrorTypes, RequestSlot
+from .transport import REQUEST_TIMEOUT, Budget, EltdxErrorTypes, RequestSlot
 from .values import BEIJING, check_identity, make_stamp, market_symbol, number, symbol
 
 type MacQuoteReader = Callable[[tuple[Security, ...], tuple[str, ...], Budget], dict[Security, dict[str, Any]]]
@@ -307,7 +307,7 @@ def native_mac_reader() -> MacQuoteReader:
 
         def collect() -> dict[Security, dict[str, Any]]:
             parsed: dict[Security, dict[str, Any]] = {}
-            with mac.MacConnection(next(hosts), MAC_PORT, min(4.0, budget.remaining())) as connection:
+            with mac.MacConnection(next(hosts), MAC_PORT, min(REQUEST_TIMEOUT, budget.remaining())) as connection:
                 for offset in range(0, len(securities), _MAC_BATCH_SIZE):
                     budget.remaining()
                     batch = securities[offset : offset + _MAC_BATCH_SIZE]
@@ -350,7 +350,7 @@ def native_belong_board_reader() -> BelongBoardReader:
 
         def collect() -> dict[Security, frozenset[str]]:
             parsed: dict[Security, frozenset[str]] = {}
-            with mac.MacConnection(next(hosts), MAC_PORT, min(4.0, budget.remaining())) as connection:
+            with mac.MacConnection(next(hosts), MAC_PORT, min(REQUEST_TIMEOUT, budget.remaining())) as connection:
                 for sec in securities:
                     budget.remaining()
                     rows = connection.execute(SymbolBelongBoardCmd(_MAC_MARKETS[sec.market], sec.code))
@@ -373,7 +373,6 @@ class EltdxMarketCapability(MarketCapability):
         self,
         clock: Clock,
         *,
-        client: Any,
         slot: RequestSlot,
         source: str = "eltdx",
         errors: EltdxErrorTypes | None = None,
@@ -381,7 +380,6 @@ class EltdxMarketCapability(MarketCapability):
         belong_board_reader: BelongBoardReader | None = None,
     ) -> None:
         self.clock = clock
-        self._client = client
         self._source = source
         self._errors = errors or EltdxErrorTypes()
         self._soft_errors: tuple[type[BaseException], ...] = (
@@ -421,8 +419,8 @@ class EltdxMarketCapability(MarketCapability):
             return DragonBoard(self._stamp(), day, None)
 
         def collect(budget: Budget) -> DragonBoard:
-            response = budget.read(
-                lambda: self._client.f10.call("CWServ.tdxsj_lhbd_lhbzl", params=["0", day.isoformat(), "1"])
+            response = budget.call(
+                lambda client: client.f10.call("CWServ.tdxsj_lhbd_lhbzl", params=["0", day.isoformat(), "1"])
             )
             if (
                 not response.ok
@@ -466,8 +464,8 @@ class EltdxMarketCapability(MarketCapability):
             return LimitEvents(self._stamp(), frozenset(), ())
 
         def collect(budget: Budget) -> LimitEvents:
-            response = budget.read(
-                lambda: self._client.f10.limit_up_down_list(
+            response = budget.call(
+                lambda client: client.f10.limit_up_down_list(
                     selected[0].strftime("%Y%m%d"), selected[-1].strftime("%Y%m%d")
                 )
             )
@@ -534,7 +532,7 @@ class EltdxMarketCapability(MarketCapability):
             info = self._security_info(security, self.clock.now().astimezone(BEIJING).date(), budget)
             name, ordinary = info.name, info.ordinary_a_share
             observed = replace(security, name=name)
-            finance = budget.read(lambda: self._client.corporate.finance_batch([code], on_missing="skip"))
+            finance = budget.call(lambda client: client.corporate.finance_batch([code], on_missing="skip"))
             if len(finance.records) != 1:
                 return None
             listing = _date_value(getattr(_one(finance.records, security), "ipo_date", None))
@@ -543,7 +541,7 @@ class EltdxMarketCapability(MarketCapability):
             eligible = [i for i in indexes if listing <= sessions[i - 5]]
             if not eligible:
                 return None
-            changes = budget.read(lambda: self._client.corporate.capital_changes(code))
+            changes = budget.call(lambda client: client.corporate.capital_changes(code))
             if changes is None:
                 return None
             check_identity(changes, security)
@@ -592,8 +590,8 @@ class EltdxMarketCapability(MarketCapability):
         span = (self.clock.now().astimezone(BEIJING).date() - first).days + 1
         while offset < span:
             count = min(800, span - offset)
-            page = budget.read(
-                lambda start=offset, n=count: self._client.bars.get(
+            page = budget.call(
+                lambda client, start=offset, n=count: client.bars.get(
                     code, period="day", adjust="none", start=start, count=n, all_pages=False, bar_time="start"
                 )
             )
@@ -622,8 +620,8 @@ class EltdxMarketCapability(MarketCapability):
             return cached
         rows: dict[str, list[Any]] = {}
         offset = 0
-        while page := budget.read(
-            lambda start=offset: self._client.codes.list(market.lower(), start=start, limit=1600)
+        while page := budget.call(
+            lambda client, start=offset: client.codes.list(market.lower(), start=start, limit=1600)
         ):
             for row in page:
                 rows.setdefault(row.code, []).append(row)
@@ -660,7 +658,7 @@ class EltdxMarketCapability(MarketCapability):
         if cached is not None:
             self._special_limits_cache.move_to_end(day)
             return cached
-        records = budget.read(lambda: self._client.limits.scan_special())
+        records = budget.call(lambda client: client.limits.scan_special())
         parsed: dict[Security, Prices] = {}
         for row in records:
             exchange = getattr(row, "exchange", None)
@@ -771,7 +769,7 @@ class EltdxMarketCapability(MarketCapability):
         return self._slot.run(deadline, lambda budget: self._auction(security, day, session, budget), stop=stop)
 
     def _session_date(self, budget: Budget) -> date | None:
-        ack = budget.read(lambda: self._client.session.heartbeat())
+        ack = budget.call(lambda client: client.session.heartbeat())
         value = getattr(ack, "server_date", None)
         return value if type(value) is date else None
 
@@ -789,7 +787,7 @@ class EltdxMarketCapability(MarketCapability):
                 raise Rejected(exc.problem) from None
             except self._soft_errors:
                 budget.remaining()
-        page = budget.read(lambda: self._client.trades.today(code))
+        page = budget.call(lambda client: client.trades.today(code))
         check_identity(page, security)
         now_minutes = now.hour * 60 + now.minute
         has_future_tick = any(row.time_minutes > now_minutes + 1 for row in page.ticks)
@@ -800,7 +798,7 @@ class EltdxMarketCapability(MarketCapability):
             if page.trading_date not in (None, day) or page.start != start:
                 break
             start += page.count
-            page = budget.read(lambda start=start: self._client.trades.today(code, start=start))
+            page = budget.call(lambda client, start=start: client.trades.today(code, start=start))
             check_identity(page, security)
         records = page.opening_matches if session == "open" else page.actual_trades
         matches = [row for row in records if row.time_minutes == at.hour * 60 + at.minute]
@@ -905,7 +903,9 @@ class EltdxMarketCapability(MarketCapability):
                 if need_limits and any(is_etf_security(sec) for sec in valid_batch):
                     special_limits, special_failed = self._read_special_limits(day, budget)
                 codes = [market_symbol(security) for security in valid_batch]
-                response = budget.read(lambda codes=codes: self._client.quotes.get_snapshots(codes, on_missing="skip"))
+                response = budget.call(
+                    lambda client, codes=codes: client.quotes.get_snapshots(codes, on_missing="skip")
+                )
                 received_at = self.clock.now()
                 records = _indexed(response)
                 depth_records: dict[Security, Any] = {}
@@ -916,7 +916,7 @@ class EltdxMarketCapability(MarketCapability):
                     if depth_targets:
                         depth_codes = [market_symbol(sec) for sec in depth_targets]
                         try:
-                            depth_page = budget.read(lambda codes=depth_codes: self._client.quotes.get_depth(codes))
+                            depth_page = budget.call(lambda client, codes=depth_codes: client.quotes.get_depth(codes))
                             depth_records = _indexed(depth_page.records)
                             book_stamp_base = replace(
                                 self._stamp(),
@@ -944,11 +944,11 @@ class EltdxMarketCapability(MarketCapability):
                     if flow_targets:
                         flow_codes = [symbol(sec) for sec in flow_targets]
                         if len(flow_codes) == 1:
-                            raw_flow = budget.read(lambda code=flow_codes[0]: self._client.money_flow.daily(code))
+                            raw_flow = budget.call(lambda client, code=flow_codes[0]: client.money_flow.daily(code))
                             if raw_flow is not None and (key := block_full_code(raw_flow)) is not None:
                                 flow_map[key] = raw_flow
                         else:
-                            batch_flow = budget.read(lambda codes=flow_codes: self._client.money_flow.daily(codes))
+                            batch_flow = budget.call(lambda client, codes=flow_codes: client.money_flow.daily(codes))
                             flow_map = index_batch_blocks(batch_flow)
                 for security in valid_batch:
                     if security not in records:
@@ -1050,7 +1050,7 @@ class EltdxMarketCapability(MarketCapability):
     ) -> tuple[Decimal | None, Decimal | None, bool]:
         code = symbol(security)
         try:
-            series = budget.read(lambda code=code: self._client.auctions.series(code))
+            series = budget.call(lambda client, code=code: client.auctions.series(code))
             if series is None:
                 raise ValueError("开盘集合竞价明细响应为空。")
             check_identity(series, security)
@@ -1144,8 +1144,8 @@ class EltdxMarketCapability(MarketCapability):
                 for offset in range(0, len(stock_securities), 80):
                     batch = stock_securities[offset : offset + 80]
                     codes = [symbol(security) for security in batch]
-                    page = budget.read(
-                        lambda codes=codes: self._client.corporate.finance_batch(codes, on_missing="skip")
+                    page = budget.call(
+                        lambda client, codes=codes: client.corporate.finance_batch(codes, on_missing="skip")
                     )
                     records = _indexed(page.records)
                     for security in batch:
@@ -1227,7 +1227,7 @@ class EltdxMarketCapability(MarketCapability):
                 for offset in range(0, len(suspend_targets), 80):
                     batch = suspend_targets[offset : offset + 80]
                     codes = [symbol(sec) for sec in batch]
-                    rows = budget.read(lambda codes=codes: self._client.quotes.legacy(codes))
+                    rows = budget.call(lambda client, codes=codes: client.quotes.legacy(codes))
                     legacy_records = _indexed(rows) if rows else {}
                     for sec in batch:
                         entry = result[sec]
@@ -1243,7 +1243,7 @@ class EltdxMarketCapability(MarketCapability):
                 for security, entry in list(result.items()):
                     if not isinstance(entry, SecurityFacts) or not is_ordinary_stock(security):
                         continue
-                    response = budget.read(lambda code=security.code: self._client.f10.stock_industry_rank(code))
+                    response = budget.call(lambda client, code=security.code: client.f10.stock_industry_rank(code))
                     if not response.ok:
                         raise Rejected(Problem("read_failed", "行业资料读取失败。"))
                     row = next((row for table in response.tables for row in table.rows if row.get("hy_name")), None)
@@ -1305,7 +1305,6 @@ class EltdxMarketCapability(MarketCapability):
             result: dict[Security, History | Problem] = dict(rejected)
             result.update(
                 read_histories(
-                    self._client,
                     securities=supported,
                     spec=spec,
                     adjust=_ADJUST[spec.adjustment],
@@ -1355,7 +1354,6 @@ class EltdxMarketCapability(MarketCapability):
             if directory_ok:
                 result.update(
                     read_intraday_bars(
-                        self._client,
                         securities=directory_ok,
                         trading_date=trading_date,
                         now_bj=self.clock.now().astimezone(BEIJING),
@@ -1399,7 +1397,6 @@ class EltdxMarketCapability(MarketCapability):
             if directory_ok:
                 result.update(
                     read_daily_bars_range(
-                        self._client,
                         securities=directory_ok,
                         start_date=start_date,
                         end_date=end_date,
@@ -1434,7 +1431,6 @@ class EltdxMarketCapability(MarketCapability):
             result: dict[Security, CapitalChanges | Problem] = dict(rejected)
             result.update(
                 read_capital_changes(
-                    self._client,
                     securities=supported,
                     stamp_factory=self._stamp,
                     budget=budget,
@@ -1467,7 +1463,6 @@ class EltdxMarketCapability(MarketCapability):
         def collect(budget: Budget) -> HistoricalTrades:
             self._preload_directory(ident, budget)
             return read_historical_trades(
-                self._client,
                 security=ident,
                 code=code,
                 trading_date=trading_date,
@@ -1501,7 +1496,6 @@ class EltdxMarketCapability(MarketCapability):
         return self._slot.run(
             deadline,
             lambda budget: read_historical_day_facts(
-                self._client,
                 securities=securities,
                 trading_date=trading_date,
                 now_bj=self.clock.now().astimezone(BEIJING),

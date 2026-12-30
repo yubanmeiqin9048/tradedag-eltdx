@@ -529,7 +529,6 @@ def _batch_pages_map(raw: Any, securities: tuple[Security, ...]) -> dict[Securit
 
 
 def _fetch_bars_chunk(
-    client: Any,
     chunk: tuple[Security, ...],
     *,
     period: str,
@@ -542,8 +541,8 @@ def _fetch_bars_chunk(
 ) -> dict[Security, Any]:
     codes = [f"{sec.market.lower()}{sec.code}" for sec in chunk]
     target: str | list[str] = codes[0] if len(chunk) == 1 else codes
-    raw = budget.read(
-        lambda: client.bars.get(
+    raw = budget.call(
+        lambda client: client.bars.get(
             target,
             period=period,
             adjust=adjust,
@@ -563,7 +562,6 @@ def _fetch_bars_chunk(
 
 
 def _fetch_delisted_bars_chunk(
-    client: Any,
     chunk: tuple[Security, ...],
     *,
     offset: int,
@@ -571,8 +569,8 @@ def _fetch_delisted_bars_chunk(
 ) -> dict[Security, Any]:
     codes = [symbol(sec) for sec in chunk]
     target: str | list[str] = codes[0] if len(chunk) == 1 else codes
-    raw = budget.read(
-        lambda: client.delisted_bars.get(
+    raw = budget.call(
+        lambda client: client.delisted_bars.get(
             target,
             period="day",
             start=offset,
@@ -585,7 +583,6 @@ def _fetch_delisted_bars_chunk(
 
 
 def _fetch_intraday_chunk_pages(
-    client: Any,
     chunk: tuple[Security, ...],
     *,
     offset: int,
@@ -595,7 +592,6 @@ def _fetch_intraday_chunk_pages(
 ) -> dict[Security, Any]:
     if not use_minutes:
         return _fetch_bars_chunk(
-            client,
             chunk,
             period="1m",
             adjust="none",
@@ -605,14 +601,13 @@ def _fetch_intraday_chunk_pages(
         )
     codes = [f"{sec.market.lower()}{sec.code}" for sec in chunk]
     target: str | list[str] = codes[0] if len(chunk) == 1 else codes
-    raw = budget.read(lambda: client.minutes.history(target, trading_date))
+    raw = budget.call(lambda client: client.minutes.history(target, trading_date))
     if len(chunk) == 1:
         return {chunk[0]: raw} if raw is not None else {}
     return _batch_pages_map(raw, chunk)
 
 
 def _read_intraday_1m_batches(
-    client: Any,
     securities: tuple[Security, ...],
     *,
     trading_date: date,
@@ -640,7 +635,6 @@ def _read_intraday_1m_batches(
                 _read_chunked_with_soft_fallback(
                     tuple(group),
                     lambda chunk, offset=offset: _fetch_intraday_chunk_pages(
-                        client,
                         chunk,
                         offset=offset,
                         trading_date=trading_date,
@@ -705,7 +699,6 @@ def _read_intraday_1m_batches(
 
 
 def _read_intraday_minutes_batches(
-    client: Any,
     securities: tuple[Security, ...],
     *,
     trading_date: date,
@@ -719,7 +712,6 @@ def _read_intraday_minutes_batches(
     pages = _read_chunked_with_soft_fallback(
         securities,
         lambda chunk: _fetch_intraday_chunk_pages(
-            client,
             chunk,
             offset=0,
             trading_date=trading_date,
@@ -821,7 +813,6 @@ def _intraday_from_minutes_series(
 
 
 def read_intraday_bars(
-    client: Any,
     *,
     securities: tuple[Security, ...],
     trading_date: date,
@@ -836,7 +827,6 @@ def read_intraday_bars(
     """
     if (now_bj.date() - trading_date).days > _ONE_MINUTE_WINDOW_CALENDAR_DAYS:
         resolved, failed = _read_intraday_minutes_batches(
-            client,
             securities,
             trading_date=trading_date,
             stamp_factory=stamp_factory,
@@ -846,7 +836,6 @@ def read_intraday_bars(
         )
     else:
         resolved, failed, fallback = _read_intraday_1m_batches(
-            client,
             securities,
             trading_date=trading_date,
             now_bj=now_bj,
@@ -857,7 +846,6 @@ def read_intraday_bars(
         )
         if fallback:
             fallback_resolved, fallback_failed = _read_intraday_minutes_batches(
-                client,
                 tuple(fallback),
                 trading_date=trading_date,
                 stamp_factory=stamp_factory,
@@ -905,7 +893,6 @@ def _consume_daily_bars_page(
 
 
 def _read_delisted_daily_bars_batch(
-    client: Any,
     securities: tuple[Security, ...],
     *,
     start_date: date,
@@ -931,9 +918,7 @@ def _read_delisted_daily_bars_batch(
             pages.update(
                 _read_chunked_with_soft_fallback(
                     tuple(group),
-                    lambda chunk, offset=offset: _fetch_delisted_bars_chunk(
-                        client, chunk, offset=offset, budget=budget
-                    ),
+                    lambda chunk, offset=offset: _fetch_delisted_bars_chunk(chunk, offset=offset, budget=budget),
                     budget=budget,
                     transport_errors=transport_errors,
                     soft_errors=soft_errors,
@@ -991,7 +976,6 @@ def _read_delisted_daily_bars_batch(
 
 
 def read_daily_bars_range(
-    client: Any,
     *,
     securities: tuple[Security, ...],
     start_date: date,
@@ -1022,7 +1006,6 @@ def read_daily_bars_range(
                 _read_chunked_with_soft_fallback(
                     tuple(group),
                     lambda chunk, offset=offset: _fetch_bars_chunk(
-                        client,
                         chunk,
                         period="day",
                         adjust="none",
@@ -1086,7 +1069,6 @@ def read_daily_bars_range(
     if delisted_candidates:
         result.update(
             _read_delisted_daily_bars_batch(
-                client,
                 tuple(delisted_candidates),
                 start_date=start_date,
                 end_date=end_date,
@@ -1100,7 +1082,6 @@ def read_daily_bars_range(
 
 
 def read_histories(
-    client: Any,
     *,
     securities: tuple[Security, ...],
     spec: InputSpec,
@@ -1135,7 +1116,6 @@ def read_histories(
                 _read_chunked_with_soft_fallback(
                     tuple(group),
                     lambda chunk, offset=offset, count=count, stamps=group_stamps: _fetch_bars_chunk(
-                        client,
                         chunk,
                         period=spec.period,
                         adjust=adjust,
@@ -1235,7 +1215,6 @@ def _parse_capital_change_block(block: Any, security: Security) -> tuple[Corpora
 
 
 def read_capital_changes(
-    client: Any,
     *,
     securities: tuple[Security, ...],
     stamp_factory: Callable[[], Stamp],
@@ -1256,7 +1235,7 @@ def read_capital_changes(
     if targets:
         raw_blocks = _read_chunked_with_soft_fallback(
             tuple(targets),
-            lambda chunk: _fetch_share_changes_chunk(client, chunk, budget),
+            lambda chunk: _fetch_share_changes_chunk(chunk, budget),
             budget=budget,
             transport_errors=transport_errors,
             soft_errors=soft_errors,
@@ -1351,7 +1330,6 @@ def _decode_trade_batch_pages(pages: list[Any], trading_date: date, tick: Decima
 
 
 def read_historical_trades(
-    client: Any,
     *,
     security: Security,
     code: str,
@@ -1364,8 +1342,10 @@ def read_historical_trades(
     offset = 0
     previous_close: Decimal | None = None
     for _ in range(_HISTORICAL_TRADES_MAX_PAGES):
-        page = budget.read(
-            lambda start=offset: client.trades.history_batch(code, trading_date, start=start, count=_TRADE_PAGE_SIZE)
+        page = budget.call(
+            lambda client, start=offset: client.trades.history_batch(
+                code, trading_date, start=start, count=_TRADE_PAGE_SIZE
+            )
         )
         if page is None:
             raise Rejected(Problem("read_failed", "历史分笔响应为空。", subject=security))
@@ -1434,14 +1414,13 @@ def _parse_historical_limit_row(row: Any, security: Security, trading_date: date
 
 
 def _fetch_historical_limits_chunk(
-    client: Any,
     chunk: tuple[Security, ...],
     trading_date: date,
     budget: Budget,
 ) -> dict[Security, Prices]:
     by_code = {symbol(sec): sec for sec in chunk}
     codes = list(by_code)
-    table = budget.read(lambda codes=codes: client.helpers.daily_price_limits(codes, trade_date=trading_date))
+    table = budget.call(lambda client, codes=codes: client.helpers.daily_price_limits(codes, trade_date=trading_date))
     rows = getattr(table, "rows", None)
     if rows is None:
         return {}
@@ -1458,15 +1437,14 @@ def _fetch_historical_limits_chunk(
 
 
 def _fetch_share_changes_chunk(
-    client: Any,
     chunk: tuple[Security, ...],
     budget: Budget,
 ) -> dict[Security, Any]:
     codes = [symbol(sec) for sec in chunk]
     if len(chunk) == 1:
-        raw = budget.read(lambda code=codes[0]: client.corporate.capital_changes(code))
+        raw = budget.call(lambda client, code=codes[0]: client.corporate.capital_changes(code))
         return {chunk[0]: raw} if raw is not None else {}
-    batch = budget.read(lambda codes=codes: client.corporate.capital_changes(codes))
+    batch = budget.call(lambda client, codes=codes: client.corporate.capital_changes(codes))
     if batch is None:
         return {}
     if getattr(batch, "blocks", None) is not None:
@@ -1481,15 +1459,16 @@ def _fetch_share_changes_chunk(
 
 
 def _read_historical_opening_matches_chunk(
-    client: Any,
     chunk: tuple[Security, ...],
     trading_date: date,
     budget: Budget,
 ) -> dict[Security, Any]:
     codes = [symbol(sec) for sec in chunk]
     if len(chunk) == 1:
-        return {chunk[0]: budget.read(lambda code=codes[0]: client.trades.opening_match_history(code, trading_date))}
-    batch = budget.read(lambda codes=codes: client.trades.opening_match_history(codes, trading_date))
+        return {
+            chunk[0]: budget.call(lambda client, code=codes[0]: client.trades.opening_match_history(code, trading_date))
+        }
+    batch = budget.call(lambda client, codes=codes: client.trades.opening_match_history(codes, trading_date))
     result: dict[Security, Any] = {}
     for sec, code in zip(chunk, codes, strict=True):
         result[sec] = batch.get(code) if isinstance(batch, dict) else None
@@ -1533,7 +1512,6 @@ def _parse_historical_opening_match(
 
 
 def _read_historical_opening_unmatched(
-    client: Any,
     security: Security,
     trading_date: date,
     now_bj: datetime,
@@ -1546,7 +1524,7 @@ def _read_historical_opening_unmatched(
         return None
     code = symbol(security)
     try:
-        series = budget.read(lambda code=code: client.auctions.series(code, date=trading_date))
+        series = budget.call(lambda client, code=code: client.auctions.series(code, date=trading_date))
         if series is None:
             return None
         check_identity(series, security)
@@ -1584,12 +1562,12 @@ def _log_money_flow_failure(operation: str, exc: BaseException) -> None:
 
 
 def _fetch_money_flow_daily_chunk(
-    client: Any,
     chunk: tuple[Security, ...],
     budget: Budget,
 ) -> dict[Security, Any]:
     codes = [symbol(sec) for sec in chunk]
     budget.remaining()
+    client = budget.client
     if len(chunk) == 1:
         return {chunk[0]: client.money_flow.daily(codes[0])}
     batch = client.money_flow.daily(codes)
@@ -1599,12 +1577,12 @@ def _fetch_money_flow_daily_chunk(
 
 
 def _fetch_money_flow_history_chunk(
-    client: Any,
     chunk: tuple[Security, ...],
     budget: Budget,
 ) -> dict[Security, Any]:
     codes = [symbol(sec) for sec in chunk]
     budget.remaining()
+    client = budget.client
     if len(chunk) == 1:
         return {chunk[0]: client.money_flow.history(codes[0], days=_MONEY_FLOW_HISTORY_DAYS)}
     batch = client.money_flow.history(codes, days=_MONEY_FLOW_HISTORY_DAYS)
@@ -1629,9 +1607,11 @@ def _collect_money_flow_isolated[T](
         chunk = targets[offset : offset + _BATCH_CHUNK_SIZE]
         try:
             collected.update(fetch(chunk))
+            budget.repair_if_unhealthy(operation=operation)
             budget.remaining()
             continue
         except errors as exc:
+            budget.repair_if_unhealthy(operation=operation)
             budget.remaining()
             if len(chunk) == 1:
                 _log_money_flow_failure(operation, exc)
@@ -1639,8 +1619,10 @@ def _collect_money_flow_isolated[T](
         for sec in chunk:
             try:
                 collected.update(fetch((sec,)))
+                budget.repair_if_unhealthy(operation=operation)
                 budget.remaining()
             except errors as exc:
+                budget.repair_if_unhealthy(operation=operation)
                 budget.remaining()
                 _log_money_flow_failure(operation, exc)
     return collected
@@ -1681,7 +1663,6 @@ def _money_flow_from_history(security: Security, trading_date: date, series: Any
 
 
 def read_historical_day_facts(
-    client: Any,
     *,
     securities: tuple[Security, ...],
     trading_date: date,
@@ -1710,7 +1691,7 @@ def read_historical_day_facts(
     limits_map = (
         _read_chunked_with_soft_fallback(
             limit_eligible,
-            lambda chunk: _fetch_historical_limits_chunk(client, chunk, trading_date, budget),
+            lambda chunk: _fetch_historical_limits_chunk(chunk, trading_date, budget),
             budget=budget,
             transport_errors=transport_errors,
             soft_errors=soft_errors,
@@ -1724,7 +1705,7 @@ def read_historical_day_facts(
     opening_matches = (
         _read_chunked_with_soft_fallback(
             auction_targets,
-            lambda chunk: _read_historical_opening_matches_chunk(client, chunk, trading_date, budget),
+            lambda chunk: _read_historical_opening_matches_chunk(chunk, trading_date, budget),
             budget=budget,
             transport_errors=transport_errors,
             soft_errors=soft_errors,
@@ -1745,7 +1726,7 @@ def read_historical_day_facts(
     daily_flows = _collect_money_flow_isolated(
         daily_flow_targets,
         "money_flow.daily",
-        lambda chunk: _fetch_money_flow_daily_chunk(client, chunk, budget),
+        lambda chunk: _fetch_money_flow_daily_chunk(chunk, budget),
         budget,
         transport_errors,
         soft_errors,
@@ -1769,7 +1750,7 @@ def read_historical_day_facts(
     history_flows = _collect_money_flow_isolated(
         tuple(history_need_list),
         "money_flow.history",
-        lambda chunk: _fetch_money_flow_history_chunk(client, chunk, budget),
+        lambda chunk: _fetch_money_flow_history_chunk(chunk, budget),
         budget,
         transport_errors,
         soft_errors,
@@ -1792,7 +1773,6 @@ def read_historical_day_facts(
                 budget.remaining()
             if not opening_after_cutoff:
                 opening_unmatched = _read_historical_opening_unmatched(
-                    client,
                     security,
                     trading_date,
                     now_bj,
