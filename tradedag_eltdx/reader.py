@@ -58,7 +58,6 @@ from .historical import (
     DirectoryInvalid as _DirectoryInvalid,
 )
 from .historical import (
-    HistoricalEntityCache,
     Prices,
     block_full_code,
     index_batch_blocks,
@@ -407,7 +406,6 @@ class EltdxMarketCapability(MarketCapability):
         self._belong_board_reader = belong_board_reader
         self._directory: OrderedDict[tuple[str, date], dict[str, list[Any]]] = OrderedDict()
         self._special_limits_cache: OrderedDict[date, dict[Security, Prices]] = OrderedDict()
-        self._historical_entity_cache = HistoricalEntityCache()
 
     def _stamp(self, source_time: datetime | None = None) -> Stamp:
         return make_stamp(self.clock, source_time, source=self._source)
@@ -1488,7 +1486,8 @@ class EltdxMarketCapability(MarketCapability):
         stop: StopSignal | None = None,
     ) -> dict[Security, HistoricalDayFacts | Problem]:
         """
-        批量读取指定历史交易日的可选逐日增强事实（历史涨跌停边界、历史每日股本、09:25 开盘竞价及已收盘日度主力净流入）。
+        批量读取指定历史交易日的可选逐日增强事实（历史涨跌停边界、09:25 开盘竞价及已收盘日度主力净流入）；
+        历史每日股本不在此重复拼装（置为 None），由宿主结合 `capital_changes` 与 `facts` 统一还原并缓存。
         单个成员目录精度不符时逐项返回 `Problem("read_failed")`；单个增强子查询缺失或软失败仅留空对应字段。
 
         :raises Rejected: 证券不受支持、超时或公共传输失败时抛出。
@@ -1511,7 +1510,6 @@ class EltdxMarketCapability(MarketCapability):
                 budget=budget,
                 transport_errors=self._errors.transport_errors,
                 soft_errors=self._historical_soft_errors,
-                entity_cache=self._historical_entity_cache,
             ),
             stop=stop,
         )

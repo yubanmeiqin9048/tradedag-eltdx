@@ -9,8 +9,8 @@ from unittest.mock import Mock
 import pytest
 from eltdx.exceptions import EltdxError, ResponseTimeoutError, TransportError
 from eltdx.models import AuctionPoint, AuctionSeries
-from helpers import BEIJING, END, PLUGIN_DIR, STOCK, Clock, open_capability, record, sdk
-from tradedag_sdk import HistoricalDayFacts, Problem, Rejected, Security, load_plugin
+from helpers import BEIJING, END, STOCK, Clock, open_capability, record, sdk
+from tradedag_sdk import HistoricalDayFacts, Problem, Rejected, Security
 
 STAR = Security("SH", "688001")
 CHINEXT = Security("SZ", "300001")
@@ -197,180 +197,31 @@ def test_historical_day_facts_reads_unambiguous_limits_and_never_fabricates_ambi
         plugin.close()
 
 
-def test_historical_day_facts_reconstructs_share_capital_step_function_and_guards_finance_fallback() -> None:
-    s_step = Security("SZ", "000001")
-    s_fallback = Security("SH", "600519")
-    s_later_change = Security("SZ", "000002")
-    s_pre_ipo = Security("SH", "688001")
+def test_historical_day_facts_delegates_share_capital_to_host_without_calling_corporate_apis() -> None:
+    s_stock = Security("SZ", "000001")
+    s_sh = Security("SH", "600519")
     client = _silent_client()
     client.codes.list.side_effect = lambda market, start=0, limit=1600: (
         []
         if start
         else [
             Row(exchange="sh", code="600519", name="贵州茅台", category="a_share", multiple=100, decimal=2),
-            Row(exchange="sh", code="688001", name="华兴源创", category="a_share", multiple=100, decimal=2),
             Row(exchange="sh", code="510300", name="沪深300ETF", category="etf", multiple=100, decimal=3),
             Row(exchange="sh", code="000300", name="沪深300", category="index", multiple=100, decimal=2),
         ]
         if market == "sh"
-        else [
-            Row(exchange="sz", code="000001", name="平安银行", category="a_share", multiple=100, decimal=2),
-            Row(exchange="sz", code="000002", name="万科A", category="a_share", multiple=100, decimal=2),
-        ]
+        else [Row(exchange="sz", code="000001", name="平安银行", category="a_share", multiple=100, decimal=2)]
     )
-
-    def cap_changes(code: str | list[str]) -> Row:
-        if isinstance(code, list):
-            return Row(blocks=tuple(cap_changes(item) for item in code))
-        if code == "sz000001":
-            return Row(
-                exchange="sz",
-                code="000001",
-                market_id=0,
-                records=[
-                    Row(
-                        exchange="sz",
-                        code="000001",
-                        market_id=0,
-                        date=date(2025, 8, 1),
-                        category_raw=5,
-                        c1_value=0.0,
-                        c2_value=0.0,
-                        c3_value=140_000_000.0,
-                        c4_value=150_000_000.0,
-                    ),
-                    Row(
-                        exchange="sz",
-                        code="000001",
-                        market_id=0,
-                        date=date(2024, 3, 15),
-                        category_raw=2,
-                        c1_value=0.0,
-                        c2_value=0.0,
-                        c3_value=110_000_000.0,
-                        c4_value=120_000_000.0,
-                    ),
-                    Row(
-                        exchange="sz",
-                        code="000001",
-                        market_id=0,
-                        date=date(2024, 9, 10),
-                        category_raw=10,
-                        c1_value=0.0,
-                        c2_value=0.0,
-                        c3_value=0.0,
-                        c4_value=125_000_000.0,
-                    ),
-                    Row(
-                        exchange="sz",
-                        code="000001",
-                        market_id=0,
-                        date=date(2024, 10, 1),
-                        category_raw=1,
-                        c1_value=2.0,
-                        c2_value=0.0,
-                        c3_value=999.0,
-                        c4_value=999.0,
-                    ),
-                    Row(
-                        exchange="sz",
-                        code="000001",
-                        market_id=0,
-                        date=date(2024, 10, 2),
-                        category_raw=13,
-                        c1_value=0.0,
-                        c2_value=0.0,
-                        c3_value=888.0,
-                        c4_value=888.0,
-                    ),
-                ],
-            )
-        if code == "sh600519":
-            return Row(exchange="sh", code="600519", market_id=1, records=[])
-        if code == "sz000002":
-            return Row(
-                exchange="sz",
-                code="000002",
-                market_id=0,
-                records=[
-                    Row(
-                        exchange="sz",
-                        code="000002",
-                        market_id=0,
-                        date=date(2025, 6, 1),
-                        category_raw=5,
-                        c1_value=0.0,
-                        c2_value=0.0,
-                        c3_value=200_000_000.0,
-                        c4_value=210_000_000.0,
-                    )
-                ],
-            )
-        if code == "sh688001":
-            return Row(exchange="sh", code="688001", market_id=1, records=[])
-        raise AssertionError(f"unexpected capital_changes call for {code}")
-
-    client.corporate.capital_changes.side_effect = cap_changes
-
-    def finance_batch(codes: list[str], on_missing: str = "raise") -> Row:
-        assert on_missing == "skip"
-        rows = []
-        if "sh600519" in codes:
-            rows.append(
-                Row(
-                    exchange="sh",
-                    code="600519",
-                    market_id=1,
-                    total_shares=1_256_197_800.0,
-                    circulating_shares=1_256_197_800.0,
-                    ipo_date=date(2001, 8, 27),
-                )
-            )
-        if "sh688001" in codes:
-            rows.append(
-                Row(
-                    exchange="sh",
-                    code="688001",
-                    market_id=1,
-                    total_shares=440_000_000.0,
-                    circulating_shares=400_000_000.0,
-                    ipo_date=date(2025, 2, 1),
-                )
-            )
-        return Row(records=tuple(rows))
-
-    client.corporate.finance_batch.side_effect = finance_batch
 
     plugin, cap = open_capability(Clock(), client)
     try:
-        out = cap.historical_day_facts(
-            (s_step, s_fallback, s_later_change, s_pre_ipo, ETF, HS300),
-            date(2025, 1, 15),
-            END,
-        )
-        assert _facts(out, s_step).circulating_shares == Decimal("110000000.0")
-        assert _facts(out, s_step).total_shares == Decimal("125000000.0")
-
-        assert _facts(out, s_fallback).total_shares == Decimal("1256197800.0")
-        assert _facts(out, s_fallback).circulating_shares == Decimal("1256197800.0")
-
-        assert _facts(out, s_later_change).total_shares is None
-        assert _facts(out, s_later_change).circulating_shares is None
-
-        assert _facts(out, s_pre_ipo).total_shares is None
-        assert _facts(out, s_pre_ipo).circulating_shares is None
-
-        assert _facts(out, ETF).total_shares is None
-        assert _facts(out, ETF).circulating_shares is None
-
-        assert _facts(out, HS300).total_shares is None
-        assert _facts(out, HS300).circulating_shares is None
-
-        called_finance_codes = [c for call in client.corporate.finance_batch.call_args_list for c in call.args[0]]
-        assert "sz000001" not in called_finance_codes
-        assert "sz000002" not in called_finance_codes
-        assert "sh510300" not in called_finance_codes
-        assert "sh000300" not in called_finance_codes
+        out = cap.historical_day_facts((s_stock, s_sh, ETF, HS300), date(2025, 1, 15), END)
+        for sec in (s_stock, s_sh, ETF, HS300):
+            facts = _facts(out, sec)
+            assert facts.total_shares is None
+            assert facts.circulating_shares is None
+        client.corporate.capital_changes.assert_not_called()
+        client.corporate.finance_batch.assert_not_called()
     finally:
         plugin.close()
 
@@ -720,30 +571,6 @@ def test_historical_day_facts_isolates_per_security_per_subfeature_soft_failures
             ),
         )
 
-    def cap_changes(code: str | list[str]) -> Row:
-        if isinstance(code, list):
-            return Row(blocks=tuple(cap_changes(item) for item in code))
-        if code == "sz300001":
-            raise EltdxError("xdxr missing")
-        return Row(
-            exchange="sh",
-            code="688001",
-            market_id=1,
-            records=(
-                Row(
-                    exchange="sh",
-                    code="688001",
-                    market_id=1,
-                    date=date(2024, 1, 1),
-                    category_raw=2,
-                    c1_value=0.0,
-                    c2_value=0.0,
-                    c3_value=400_000_000.0,
-                    c4_value=440_000_000.0,
-                ),
-            ),
-        )
-
     def opening_match(code: str | list[str], day: date) -> object:
         if isinstance(code, list):
             return {item: opening_match(item, day) for item in code}
@@ -778,7 +605,6 @@ def test_historical_day_facts_isolates_per_security_per_subfeature_soft_failures
         )
 
     client.helpers.daily_price_limits.side_effect = limits_side_effect
-    client.corporate.capital_changes.side_effect = cap_changes
     client.trades.opening_match_history.side_effect = opening_match
     client.auctions.series.side_effect = auction_series
     client.money_flow.daily.side_effect = daily_flow
@@ -791,8 +617,8 @@ def test_historical_day_facts_isolates_per_security_per_subfeature_soft_failures
         assert isinstance(star_facts, HistoricalDayFacts)
         assert star_facts.upper_limit is None
         assert star_facts.lower_limit is None
-        assert star_facts.total_shares == Decimal("440000000.0")
-        assert star_facts.circulating_shares == Decimal("400000000.0")
+        assert star_facts.total_shares is None
+        assert star_facts.circulating_shares is None
         assert star_facts.opening_auction_price is None
         assert star_facts.opening_auction_shares is None
         assert star_facts.opening_auction_unmatched_shares == -8000
@@ -808,6 +634,7 @@ def test_historical_day_facts_isolates_per_security_per_subfeature_soft_failures
         assert chinext_facts.opening_auction_shares == 5000
         assert chinext_facts.opening_auction_unmatched_shares is None
         assert chinext_facts.daily_main_net_inflow is None
+        client.corporate.capital_changes.assert_not_called()
         client.corporate.finance_batch.assert_not_called()
     finally:
         plugin.close()
@@ -817,7 +644,6 @@ def test_historical_day_facts_isolates_per_security_per_subfeature_soft_failures
     ("failing_attr", "exc", "expected_code"),
     [
         ("helpers.daily_price_limits", TransportError("socket reset"), "read_failed"),
-        ("corporate.capital_changes", OSError("connection lost"), "read_failed"),
         ("trades.opening_match_history", ResponseTimeoutError("timed out"), "timeout"),
         ("auctions.series", TimeoutError("timed out"), "timeout"),
     ],
@@ -981,164 +807,6 @@ def test_historical_day_facts_money_flow_failure_still_respects_stop_signal() ->
         plugin.close()
 
 
-def test_historical_day_facts_caches_share_changes_and_finance_shares_per_live_day() -> None:
-    s_step = Security("SZ", "000001")
-    s_fin = Security("SH", "600519")
-    client = _silent_client()
-    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
-        []
-        if start
-        else [Row(exchange="sh", code="600519", name="贵州茅台", category="a_share", multiple=100, decimal=2)]
-        if market == "sh"
-        else [Row(exchange="sz", code="000001", name="平安银行", category="a_share", multiple=100, decimal=2)]
-    )
-
-    def cap_changes(code: str | list[str]) -> Row:
-        if isinstance(code, list):
-            return Row(blocks=tuple(cap_changes(item) for item in code))
-        if code == "sz000001":
-            return Row(
-                exchange="sz",
-                code="000001",
-                market_id=0,
-                records=(
-                    Row(
-                        exchange="sz",
-                        code="000001",
-                        market_id=0,
-                        date=date(2025, 1, 1),
-                        category_raw=2,
-                        c1_value=0.0,
-                        c2_value=0.0,
-                        c3_value=110_000_000.0,
-                        c4_value=120_000_000.0,
-                    ),
-                    Row(
-                        exchange="sz",
-                        code="000001",
-                        market_id=0,
-                        date=date(2025, 6, 1),
-                        category_raw=5,
-                        c1_value=0.0,
-                        c2_value=0.0,
-                        c3_value=140_000_000.0,
-                        c4_value=150_000_000.0,
-                    ),
-                ),
-            )
-        return Row(exchange="sh", code="600519", market_id=1, records=())
-
-    client.corporate.capital_changes.side_effect = cap_changes
-    client.corporate.finance_batch.return_value = Row(
-        records=(
-            Row(
-                exchange="sh",
-                code="600519",
-                market_id=1,
-                total_shares=1_256_197_800.0,
-                circulating_shares=1_256_197_800.0,
-                ipo_date=date(2025, 2, 1),
-            ),
-        )
-    )
-    clock = Clock()
-    plugin, cap = open_capability(clock, client)
-    try:
-        day1 = cap.historical_day_facts((s_step, s_fin), date(2025, 1, 15), clock.now() + timedelta(minutes=1))
-        assert _facts(day1, s_step).total_shares == Decimal("120000000.0")
-        assert _facts(day1, s_fin).total_shares is None
-
-        day2 = cap.historical_day_facts((s_step, s_fin), date(2025, 6, 15), clock.now() + timedelta(minutes=1))
-        assert _facts(day2, s_step).total_shares == Decimal("150000000.0")
-        assert _facts(day2, s_step).circulating_shares == Decimal("140000000.0")
-        assert _facts(day2, s_fin).total_shares == Decimal("1256197800.0")
-        assert _facts(day2, s_fin).circulating_shares == Decimal("1256197800.0")
-        assert client.corporate.capital_changes.call_count == 1
-        assert client.corporate.finance_batch.call_count == 1
-
-        clock.at += timedelta(days=1)
-        cap.historical_day_facts((s_step, s_fin), date(2025, 6, 16), clock.now() + timedelta(minutes=1))
-        assert client.corporate.capital_changes.call_count == 2
-        assert client.corporate.finance_batch.call_count == 2
-    finally:
-        plugin.close()
-
-
-def test_historical_entity_cache_enforces_lru_bound() -> None:
-    import importlib
-
-    plugin_cls = load_plugin(PLUGIN_DIR).plugin_class
-    historical = importlib.import_module(f"{plugin_cls.__module__.rsplit('.', 1)[0]}.historical")
-    cache = historical.HistoricalEntityCache(max_entries=2)
-    live_day = date(2026, 11, 20)
-    s1, s2, s3 = Security("SZ", "000001"), Security("SZ", "000002"), Security("SH", "600000")
-    cache.put_share_changes(live_day, s1, ())
-    cache.put_share_changes(live_day, s2, ())
-    assert cache.get_share_changes(live_day, s1) == ()
-    cache.put_share_changes(live_day, s3, ())
-    assert cache.get_share_changes(live_day, s2) is None
-    assert cache.get_share_changes(live_day, s1) == ()
-    assert cache.get_share_changes(live_day, s3) == ()
-
-
-def test_historical_day_facts_isolates_finance_fallback_soft_error_and_propagates_transport() -> None:
-    s_bad = Security("SH", "688001")
-    s_ok = Security("SH", "600519")
-    s_uncached = Security("SH", "600036")
-    target_day = date(2025, 3, 10)
-    client = _silent_client()
-    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
-        []
-        if start
-        else [
-            Row(exchange="sh", code="688001", name="华兴源创", category="a_share", multiple=100, decimal=2),
-            Row(exchange="sh", code="600519", name="贵州茅台", category="a_share", multiple=100, decimal=2),
-            Row(exchange="sh", code="600036", name="招商银行", category="a_share", multiple=100, decimal=2),
-        ]
-        if market == "sh"
-        else []
-    )
-
-    def empty_cap_changes(code: str | list[str]) -> Row:
-        if isinstance(code, list):
-            return Row(blocks=tuple(empty_cap_changes(item) for item in code))
-        return Row(exchange=code[:2], code=code[2:], market_id=1, records=())
-
-    client.corporate.capital_changes.side_effect = empty_cap_changes
-
-    def finance_side_effect(codes: list[str], on_missing: str = "raise") -> Row:
-        if "sh688001" in codes:
-            raise EltdxError("finance missing for sh688001")
-        return Row(
-            records=(
-                Row(
-                    exchange="sh",
-                    code="600519",
-                    market_id=1,
-                    total_shares=1_256_197_800.0,
-                    circulating_shares=1_256_197_800.0,
-                    ipo_date=date(2001, 8, 27),
-                ),
-            )
-        )
-
-    client.corporate.finance_batch.side_effect = finance_side_effect
-    plugin, cap = open_capability(Clock(), client)
-    try:
-        out = cap.historical_day_facts((s_bad, s_ok), target_day, END)
-        assert _facts(out, s_bad).total_shares is None
-        assert _facts(out, s_bad).circulating_shares is None
-        assert _facts(out, s_ok).total_shares == Decimal("1256197800.0")
-        assert _facts(out, s_ok).circulating_shares == Decimal("1256197800.0")
-
-        client.corporate.finance_batch.side_effect = TransportError("finance transport failed")
-        with pytest.raises(Rejected) as rejected:
-            cap.historical_day_facts((s_uncached,), target_day, END)
-        assert rejected.value.problem.code == "read_failed"
-    finally:
-        plugin.close()
-
-
 def test_historical_day_facts_honors_stop_signal() -> None:
     client = _silent_client()
     stop = Event()
@@ -1148,119 +816,5 @@ def test_historical_day_facts_honors_stop_signal() -> None:
         with pytest.raises(Rejected) as rejected:
             cap.historical_day_facts((STOCK,), date(2025, 3, 10), END, stop=stop)
         assert rejected.value.problem.code == "timeout"
-    finally:
-        plugin.close()
-
-
-def test_historical_day_facts_batches_capital_changes_at_75_and_isolates_soft_fallback() -> None:
-    target_day = date(2025, 3, 10)
-    many = tuple(Security("SZ", f"{i:06d}") for i in range(1, 77))
-    client = _silent_client()
-    client.codes.list.side_effect = lambda market, start=0, limit=1600: (
-        []
-        if start or market != "sz"
-        else [
-            Row(exchange="sz", code=sec.code, name=f"股票{sec.code}", category="a_share", multiple=100, decimal=2)
-            for sec in many
-        ]
-    )
-
-    def share_block(sec_code: str, total: float, circulating: float) -> Row:
-        return Row(
-            exchange=sec_code[:2],
-            code=sec_code[2:],
-            full_code=sec_code,
-            market_id=int(sec_code.startswith("sh")),
-            records=(
-                Row(
-                    exchange=sec_code[:2],
-                    code=sec_code[2:],
-                    market_id=int(sec_code.startswith("sh")),
-                    date=date(2025, 1, 1),
-                    category_raw=2,
-                    c1_value=0.0,
-                    c2_value=0.0,
-                    c3_value=circulating,
-                    c4_value=total,
-                ),
-            ),
-        )
-
-    batch_args: list[str | list[str]] = []
-
-    def batch_cap_changes(codes: str | list[str]) -> Row:
-        batch_args.append(codes)
-        if isinstance(codes, str):
-            return share_block(codes, 200_000_000.0, 180_000_000.0)
-        return Row(blocks=tuple(share_block(code, 200_000_000.0, 180_000_000.0) for code in codes))
-
-    client.corporate.capital_changes.side_effect = batch_cap_changes
-    plugin, cap = open_capability(Clock(), client)
-    try:
-        out = cap.historical_day_facts(many, target_day, END)
-        assert len(batch_args) == 2
-        assert isinstance(batch_args[0], list) and len(batch_args[0]) == 75
-        assert batch_args[1] == "sz000076"
-        assert all(_facts(out, sec).total_shares == Decimal("200000000.0") for sec in many)
-
-        s_ok, s_soft, s_bad_block = many[0], many[1], many[2]
-        fallback_calls: list[str | list[str]] = []
-
-        def soft_fallback_changes(code: str | list[str]) -> Row:
-            fallback_calls.append(code)
-            if isinstance(code, list):
-                raise EltdxError("batch capital_changes rejected")
-            if code == "sz000002":
-                raise EltdxError("single capital_changes failed")
-            return share_block(code, 300_000_000.0, 250_000_000.0)
-
-        fresh_plugin, fresh_cap = open_capability(Clock(), client)
-        try:
-            client.corporate.capital_changes.side_effect = soft_fallback_changes
-            res = fresh_cap.historical_day_facts((s_ok, s_soft), target_day, END)
-            assert fallback_calls == [["sz000001", "sz000002"], "sz000001", "sz000002"]
-            assert _facts(res, s_ok).total_shares == Decimal("300000000.0")
-            assert _facts(res, s_soft).total_shares is None
-        finally:
-            fresh_plugin.close()
-
-        block_plugin, block_cap = open_capability(Clock(), client)
-        try:
-            block_calls: list[str | list[str]] = []
-
-            def partial_bad_batch(codes: str | list[str]) -> Row:
-                block_calls.append(codes)
-                assert isinstance(codes, list)
-                return Row(
-                    blocks=(
-                        share_block("sz000001", 400_000_000.0, 350_000_000.0),
-                        Row(
-                            exchange="sz",
-                            code="000003",
-                            market_id=0,
-                            records=(
-                                Row(
-                                    exchange="sz",
-                                    code="000003",
-                                    market_id=0,
-                                    date=None,
-                                    category_raw=2,
-                                    c1_value=0.0,
-                                    c2_value=0.0,
-                                    c3_value=10.0,
-                                    c4_value=20.0,
-                                ),
-                            ),
-                        ),
-                    )
-                )
-
-            client.corporate.capital_changes.side_effect = partial_bad_batch
-            res_partial = block_cap.historical_day_facts((s_ok, s_bad_block), target_day, END)
-            assert block_calls == [["sz000001", "sz000003"]]
-            assert _facts(res_partial, s_ok).total_shares == Decimal("400000000.0")
-            assert _facts(res_partial, s_bad_block).total_shares is None
-        finally:
-            block_plugin.close()
     finally:
         plugin.close()

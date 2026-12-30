@@ -1,10 +1,8 @@
 import math
-from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from threading import Lock
 from typing import Any
 
 from tradedag_sdk import (
@@ -37,8 +35,6 @@ from .values import BEIJING, check_identity, number, symbol
 
 type Prices = tuple[Decimal | None, Decimal | None]
 type ShareCapitalPair = tuple[Decimal | None, Decimal | None]
-type ShareChangeRow = tuple[date, ShareCapitalPair]
-type FinanceShareRecord = tuple[date | None, ShareCapitalPair]
 
 CENT = Decimal("0.01")
 OPEN_AUCTION_START_SECONDS = 9 * 3600 + 15 * 60
@@ -70,54 +66,7 @@ _MONEY_FLOW_HISTORY_MAX_AGE_DAYS = 120
 _MONEY_FLOW_DATE_KEY = "N001"
 _MONEY_FLOW_CODE_KEY = "N002"
 _MONEY_FLOW_MAIN_NET_KEY = "N004"
-_HISTORICAL_ENTITY_CACHE_MAX_ENTRIES = 4096
 _MEMBER_REJECT_CODES = frozenset({"read_failed", "missing_input", "history_short", "unsupported"})
-
-
-class HistoricalEntityCache:
-    """
-    按 `(live_today, security)` 缓存历史逐日事实所需的股本变动与财务股本记录，受线程锁保护且容量有界。
-    """
-
-    def __init__(self, max_entries: int = _HISTORICAL_ENTITY_CACHE_MAX_ENTRIES) -> None:
-        if max_entries <= 0:
-            raise ValueError("缓存上限必须为正整数。")
-        self._max_entries = max_entries
-        self._lock = Lock()
-        self._share_changes: OrderedDict[tuple[date, Security], tuple[ShareChangeRow, ...]] = OrderedDict()
-        self._finance_shares: OrderedDict[tuple[date, Security], FinanceShareRecord] = OrderedDict()
-
-    def get_share_changes(self, live_today: date, security: Security) -> tuple[ShareChangeRow, ...] | None:
-        key = (live_today, security)
-        with self._lock:
-            cached = self._share_changes.get(key)
-            if cached is not None:
-                self._share_changes.move_to_end(key)
-            return cached
-
-    def put_share_changes(self, live_today: date, security: Security, rows: tuple[ShareChangeRow, ...]) -> None:
-        key = (live_today, security)
-        with self._lock:
-            self._share_changes[key] = rows
-            self._share_changes.move_to_end(key)
-            while len(self._share_changes) > self._max_entries:
-                self._share_changes.popitem(last=False)
-
-    def get_finance_shares(self, live_today: date, security: Security) -> FinanceShareRecord | None:
-        key = (live_today, security)
-        with self._lock:
-            cached = self._finance_shares.get(key)
-            if cached is not None:
-                self._finance_shares.move_to_end(key)
-            return cached
-
-    def put_finance_shares(self, live_today: date, security: Security, record: FinanceShareRecord) -> None:
-        key = (live_today, security)
-        with self._lock:
-            self._finance_shares[key] = record
-            self._finance_shares.move_to_end(key)
-            while len(self._finance_shares) > self._max_entries:
-                self._finance_shares.popitem(last=False)
 
 
 @dataclass(frozen=True)
@@ -1508,22 +1457,6 @@ def _fetch_historical_limits_chunk(
     return parsed
 
 
-def _share_capital_at_date(rows: tuple[ShareChangeRow, ...], trading_date: date) -> tuple[ShareCapitalPair, bool]:
-    total_at: Decimal | None = None
-    circulating_at: Decimal | None = None
-    has_subsequent = False
-    for ex_date, (total, circulating) in rows:
-        if ex_date <= trading_date:
-            if total is not None:
-                total_at = total
-            if circulating is not None:
-                circulating_at = circulating
-        else:
-            has_subsequent = True
-    need_fallback = (not has_subsequent) and (total_at is None or circulating_at is None)
-    return (total_at, circulating_at), need_fallback
-
-
 def _fetch_share_changes_chunk(
     client: Any,
     chunk: tuple[Security, ...],
@@ -1545,42 +1478,6 @@ def _fetch_share_changes_chunk(
             if code == key:
                 return {sec: batch}
     return {}
-
-
-def _fetch_historical_finance_chunk(
-    client: Any,
-    chunk: tuple[Security, ...],
-    budget: Budget,
-) -> dict[Security, FinanceShareRecord]:
-    codes = [symbol(sec) for sec in chunk]
-    page = budget.read(lambda codes=codes: client.corporate.finance_batch(codes, on_missing="skip"))
-    records = indexed_records(page.records)
-    parsed: dict[Security, FinanceShareRecord] = {}
-    for sec in chunk:
-        raw = records.get(sec)
-        if raw is None:
-            continue
-        ipo_date = parse_date_value(getattr(raw, "ipo_date", None))
-        total = _optional_positive_decimal(getattr(raw, "total_shares", None))
-        circulating = _optional_positive_decimal(getattr(raw, "circulating_shares", None))
-        parsed[sec] = (ipo_date, (total, circulating))
-    return parsed
-
-
-def _apply_finance_share_record(
-    shares_map: dict[Security, ShareCapitalPair],
-    security: Security,
-    trading_date: date,
-    record: FinanceShareRecord,
-) -> None:
-    ipo_date, (fin_total, fin_circulating) = record
-    if ipo_date is not None and trading_date < ipo_date:
-        return
-    cur_total, cur_circulating = shares_map.get(security, (None, None))
-    shares_map[security] = (
-        cur_total if cur_total is not None else fin_total,
-        cur_circulating if cur_circulating is not None else fin_circulating,
-    )
 
 
 def _read_historical_opening_matches_chunk(
@@ -1794,7 +1691,6 @@ def read_historical_day_facts(
     budget: Budget,
     transport_errors: tuple[type[BaseException], ...],
     soft_errors: tuple[type[BaseException], ...],
-    entity_cache: HistoricalEntityCache | None = None,
 ) -> dict[Security, HistoricalDayFacts | Problem]:
     day = now_bj.date()
     result: dict[Security, HistoricalDayFacts | Problem] = {}
@@ -1822,78 +1718,6 @@ def read_historical_day_facts(
         if limit_eligible
         else {}
     )
-
-    shares_map: dict[Security, ShareCapitalPair] = {}
-    finance_fallback_targets: list[Security] = []
-    resolved_share_rows: dict[Security, tuple[ShareChangeRow, ...]] = {}
-    share_change_missing: list[Security] = []
-    for security in valid_securities:
-        if not is_ordinary_stock(security):
-            continue
-        cached_rows = entity_cache.get_share_changes(day, security) if entity_cache is not None else None
-        if cached_rows is not None:
-            resolved_share_rows[security] = cached_rows
-        else:
-            share_change_missing.append(security)
-
-    if share_change_missing:
-        raw_share_changes = _read_chunked_with_soft_fallback(
-            tuple(share_change_missing),
-            lambda chunk: _fetch_share_changes_chunk(client, chunk, budget),
-            budget=budget,
-            transport_errors=transport_errors,
-            soft_errors=soft_errors,
-            chunk_size=_CAPITAL_CHANGE_BATCH_SIZE,
-        )
-        for security in share_change_missing:
-            block = raw_share_changes.get(security)
-            if block is None:
-                shares_map[security] = (None, None)
-                continue
-            try:
-                check_identity(block, security)
-                rows = tuple(
-                    sorted(
-                        (
-                            parsed
-                            for row in block.records
-                            if (parsed := _parse_share_change_row(row, security)) is not None
-                        ),
-                        key=lambda item: item[0],
-                    )
-                )
-            except (Rejected, *transport_errors):
-                raise
-            except soft_errors:
-                budget.remaining()
-                shares_map[security] = (None, None)
-                continue
-            if entity_cache is not None:
-                entity_cache.put_share_changes(day, security, rows)
-            resolved_share_rows[security] = rows
-
-    for security, rows in resolved_share_rows.items():
-        share_pair, need_fallback = _share_capital_at_date(rows, trading_date)
-        shares_map[security] = share_pair
-        if need_fallback:
-            cached_finance = entity_cache.get_finance_shares(day, security) if entity_cache is not None else None
-            if cached_finance is not None:
-                _apply_finance_share_record(shares_map, security, trading_date, cached_finance)
-            else:
-                finance_fallback_targets.append(security)
-
-    if finance_fallback_targets:
-        finance_map = _read_chunked_with_soft_fallback(
-            tuple(finance_fallback_targets),
-            lambda chunk: _fetch_historical_finance_chunk(client, chunk, budget),
-            budget=budget,
-            transport_errors=transport_errors,
-            soft_errors=soft_errors,
-        )
-        for sec, record in finance_map.items():
-            if entity_cache is not None:
-                entity_cache.put_finance_shares(day, sec, record)
-            _apply_finance_share_record(shares_map, sec, trading_date, record)
 
     opening_after_cutoff = datetime.combine(trading_date, time(9, 25), BEIJING) > now_bj
     auction_targets = tuple(sec for sec in valid_securities if not is_index_security(sec) and not opening_after_cutoff)
@@ -1953,7 +1777,6 @@ def read_historical_day_facts(
 
     for security in valid_securities:
         upper, lower = limits_map.get(security, (None, None))
-        total_shares, circulating_shares = shares_map.get(security, (None, None))
         opening_price: Decimal | None = None
         opening_shares: int | None = None
         opening_unmatched: int | None = None
@@ -1993,8 +1816,8 @@ def read_historical_day_facts(
             stamp_factory(),
             upper_limit=upper,
             lower_limit=lower,
-            total_shares=total_shares,
-            circulating_shares=circulating_shares,
+            total_shares=None,
+            circulating_shares=None,
             opening_auction_price=opening_price,
             opening_auction_shares=opening_shares,
             opening_auction_unmatched_shares=opening_unmatched,
