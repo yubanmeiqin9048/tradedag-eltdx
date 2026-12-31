@@ -210,6 +210,59 @@ def test_midday_break_normalizes_trailing_1300_morning_close_bar(
         plugin.close()
 
 
+@pytest.mark.parametrize(("period", "minutes"), [("1m", 1), ("5m", 5), ("15m", 15), ("30m", 30), ("60m", 60)])
+def test_afternoon_session_normalizes_same_day_1300_morning_close_alias(
+    period: Literal["1m", "5m", "15m", "30m", "60m"], minutes: int
+) -> None:
+    clock, _, bars, _, read, plugin = _setup(period, "none", count=3)
+    try:
+        clock.at = clock.at.replace(hour=14, minute=56)
+        morning_close = clock.at.replace(hour=11, minute=30)
+        prev_bar_end = morning_close - timedelta(minutes=minutes)
+        midday_alias = clock.at.replace(hour=13, minute=0)
+        first_afternoon_end = midday_alias + timedelta(minutes=minutes)
+        bars.extend(
+            [
+                bar(prev_bar_end, close=10.1),
+                bar(midday_alias, close=10.2),
+                bar(first_afternoon_end, close=10.3),
+            ]
+        )
+
+        history = read()
+        assert [(b.start, b.end, b.close) for b in history.bars] == [
+            (prev_bar_end - timedelta(minutes=minutes), prev_bar_end, Decimal("10.1")),
+            (prev_bar_end, morning_close, Decimal("10.2")),
+            (midday_alias, first_afternoon_end, Decimal("10.3")),
+        ]
+
+        bars.clear()
+        bars.extend(
+            [
+                bar(morning_close, close=10.1),
+                bar(midday_alias, close=10.2),
+                bar(first_afternoon_end, close=10.3),
+            ]
+        )
+        with pytest.raises(Rejected) as duplicate_midday:
+            read()
+        assert duplicate_midday.value.problem.code == "read_failed"
+
+        bars.clear()
+        bars.extend(
+            [
+                bar(prev_bar_end - timedelta(minutes=minutes), close=10.1),
+                bar(midday_alias, close=10.2),
+                bar(first_afternoon_end, close=10.3),
+            ]
+        )
+        with pytest.raises(Rejected) as missing_prev_bar:
+            read()
+        assert missing_prev_bar.value.problem.code == "read_failed"
+    finally:
+        plugin.close()
+
+
 def test_histories_batches_members_isolates_history_short_and_preserves_midday_alias() -> None:
     other = Security("SH", "600000")
     short_stock = Security("SZ", "000002")

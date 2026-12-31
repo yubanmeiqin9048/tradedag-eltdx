@@ -1155,6 +1155,82 @@ def test_intraday_bars_handles_midday_1300_alias_and_skips_1m_for_old_dates() ->
         plugin.close()
 
 
+def test_intraday_bars_handles_afternoon_same_day_1300_alias_for_recent_and_today() -> None:
+    afternoon = datetime(2026, 12, 31, 14, 56, tzinfo=BEIJING)
+    deadline = afternoon + timedelta(minutes=1)
+    prev_day = date(2026, 12, 28)
+    recent_day = date(2026, 12, 29)
+    today_day = afternoon.date()
+    client = sdk()
+    client.bars.get.side_effect = lambda code, **kwargs: record(
+        bars=[
+            _kline(
+                datetime(prev_day.year, prev_day.month, prev_day.day, 15, 0, tzinfo=BEIJING),
+                open_milli=10000,
+                high_milli=10020,
+                low_milli=9990,
+                close_milli=10010,
+            ),
+            _kline(
+                datetime(recent_day.year, recent_day.month, recent_day.day, 9, 31, tzinfo=BEIJING),
+                open_milli=10050,
+                high_milli=10080,
+                low_milli=10030,
+                close_milli=10060,
+            ),
+            _kline(
+                datetime(recent_day.year, recent_day.month, recent_day.day, 15, 0, tzinfo=BEIJING),
+                open_milli=10060,
+                high_milli=10100,
+                low_milli=10040,
+                close_milli=10090,
+            ),
+            _kline(
+                datetime(today_day.year, today_day.month, today_day.day, 11, 29, tzinfo=BEIJING),
+                open_milli=10090,
+                high_milli=10120,
+                low_milli=10080,
+                close_milli=10100,
+            ),
+            _kline(
+                datetime(today_day.year, today_day.month, today_day.day, 13, 0, tzinfo=BEIJING),
+                open_milli=10100,
+                high_milli=10130,
+                low_milli=10090,
+                close_milli=10120,
+            ),
+            _kline(
+                datetime(today_day.year, today_day.month, today_day.day, 13, 1, tzinfo=BEIJING),
+                open_milli=10120,
+                high_milli=10150,
+                low_milli=10110,
+                close_milli=10140,
+            ),
+        ]
+        if kwargs["start"] == 0
+        else []
+    )
+    plugin, cap = open_capability(Clock(afternoon), client)
+    try:
+        recent = cap.intraday_bars((STOCK,), recent_day, deadline)[STOCK]
+        assert isinstance(recent, HistoricalIntraday)
+        assert recent.series_kind == "ohlc"
+        assert recent.previous_close == Decimal("10.01")
+        assert [b.close for b in recent.bars] == [Decimal("10.06"), Decimal("10.09")]
+
+        today = cap.intraday_bars((STOCK,), today_day, deadline)[STOCK]
+        assert isinstance(today, HistoricalIntraday)
+        assert today.series_kind == "ohlc"
+        assert today.previous_close == Decimal("10.09")
+        assert [(b.start.hour, b.start.minute, b.end.hour, b.end.minute, b.close) for b in today.bars] == [
+            (11, 28, 11, 29, Decimal("10.10")),
+            (11, 29, 11, 30, Decimal("10.12")),
+            (13, 0, 13, 1, Decimal("10.14")),
+        ]
+    finally:
+        plugin.close()
+
+
 def test_intraday_bars_recent_matches_single_for_all_fields() -> None:
     other = Security("SH", "600000")
     client = sdk()

@@ -192,29 +192,35 @@ def parse_date_value(value: Any) -> date | None:
     return None
 
 
-def has_preceding_morning_close(bars: Any) -> bool:
-    if len(bars) < 2:
-        return False
-    prev_at = bars[-2].time.astimezone(BEIJING)
-    last_at = bars[-1].time.astimezone(BEIJING)
-    return prev_at.date() == last_at.date() and prev_at.time() == time(11, 30)
+def _has_morning_close_on_date(bars: Any, trading_date: date) -> bool:
+    for raw in bars:
+        at = raw.time.astimezone(BEIJING)
+        if at.date() == trading_date and at.time() == time(11, 30):
+            return True
+    return False
 
 
 def _normalize_midday_close_alias(
     at: datetime,
+    duration_minutes: int,
     *,
     now_bj: datetime | None,
     is_latest: bool,
-    preceded_by_morning_close: bool,
+    has_morning_close_on_day: bool,
+    preceding_at: datetime | None,
 ) -> datetime:
     if (
-        is_latest
-        and not preceded_by_morning_close
-        and now_bj is not None
-        and at.time() == time(13, 0)
-        and at.date() == now_bj.date()
-        and time(11, 29) <= now_bj.time() <= time(13, 1)
+        now_bj is None
+        or has_morning_close_on_day
+        or at.time() != time(13, 0)
+        or at.date() != now_bj.date()
+        or now_bj.time() < time(11, 29)
     ):
+        return at
+    if is_latest and now_bj.time() <= time(13, 1):
+        return datetime.combine(at.date(), time(11, 30), BEIJING)
+    expected_prev = (datetime.combine(at.date(), time(11, 30), BEIJING) - timedelta(minutes=duration_minutes)).time()
+    if preceding_at is not None and preceding_at.date() == at.date() and preceding_at.time() == expected_prev:
         return datetime.combine(at.date(), time(11, 30), BEIJING)
     return at
 
@@ -225,20 +231,23 @@ def bar_interval(
     *,
     now_bj: datetime | None = None,
     is_latest: bool = False,
-    preceded_by_morning_close: bool = False,
+    has_morning_close_on_day: bool = False,
+    preceding_at: datetime | None = None,
 ) -> tuple[datetime, datetime]:
     at = raw.time.astimezone(BEIJING)
     if period == "day":
         return datetime.combine(at.date(), time(9, 30), BEIJING), datetime.combine(at.date(), time(15), BEIJING)
     # TDX 0x052d 原始分钟线时刻（eltdx bar_time="start" 透传）实际为周期右端点（如 1m 09:31–11:30、13:01–15:00）。
-    # 午休时段 TDX 服务端会将当日上午最后一根收盘 K 线（11:30）临时标为 13:00，待午盘开市后恢复为 11:30。
+    # 当日午休及盘后清算前，TDX 服务端会将当日上午最后一根收盘 K 线（11:30）标为 13:00。
+    duration = int(period[:-1])
     at = _normalize_midday_close_alias(
         at,
+        duration,
         now_bj=now_bj,
         is_latest=is_latest,
-        preceded_by_morning_close=preceded_by_morning_close,
+        has_morning_close_on_day=has_morning_close_on_day,
+        preceding_at=preceding_at,
     )
-    duration = int(period[:-1])
     start = at - timedelta(minutes=duration)
     for start_time, end_time in ((time(9, 30), time(11, 30)), (time(13), time(15))):
         session_start = datetime.combine(at.date(), start_time, BEIJING)
@@ -489,14 +498,18 @@ def _accumulate_1m_page(
     bars_raw = page.bars
     if not bars_raw:
         return
-    preceded_by_morning_close = offset == 0 and has_preceding_morning_close(bars_raw)
+    total = len(bars_raw)
+    has_morning_close = _has_morning_close_on_date(bars_raw, now_bj.date())
     for idx, raw in enumerate(reversed(bars_raw)):
+        pos = total - 1 - idx
+        preceding_at = bars_raw[pos - 1].time.astimezone(BEIJING) if pos > 0 else None
         start, end = bar_interval(
             raw,
             "1m",
             now_bj=now_bj,
             is_latest=(offset == 0 and idx == 0),
-            preceded_by_morning_close=preceded_by_morning_close,
+            has_morning_close_on_day=has_morning_close,
+            preceding_at=preceding_at,
         )
         bar_day = start.date()
         acc.earliest_day = bar_day
@@ -1145,14 +1158,18 @@ def read_histories(
                 received = group_stamps.get(sec) or stamp_factory()
                 page_now_bj = received.received_at.astimezone(BEIJING)
                 offset = offsets[sec]
-                preceded_by_morning_close = offset == 0 and has_preceding_morning_close(page.bars)
+                total = len(page.bars)
+                has_morning_close = _has_morning_close_on_date(page.bars, page_now_bj.date())
                 for idx, raw in enumerate(reversed(page.bars)):
+                    pos = total - 1 - idx
+                    preceding_at = page.bars[pos - 1].time.astimezone(BEIJING) if pos > 0 else None
                     start, end = bar_interval(
                         raw,
                         spec.period,
                         now_bj=page_now_bj,
                         is_latest=(offset == 0 and idx == 0),
-                        preceded_by_morning_close=preceded_by_morning_close,
+                        has_morning_close_on_day=has_morning_close,
+                        preceding_at=preceding_at,
                     )
                     complete = end <= as_of_bj
                     if complete or (spec.include_in_progress and start <= as_of_bj < end and now_fn() < end):
