@@ -298,7 +298,7 @@ def _optional_positive_decimal(value: Any) -> Decimal | None:
     return parsed if parsed > 0 else None
 
 
-def _milli_price(milli: Any, fallback: Any, tick: Decimal) -> Decimal | None:
+def milli_price(milli: Any, fallback: Any, tick: Decimal) -> Decimal | None:
     if type(milli) is int:
         if milli <= 0:
             return None
@@ -321,10 +321,10 @@ def _decode_ohlc_bar_fields(
     index_mode: bool,
     label: str,
 ) -> tuple[Decimal, Decimal, Decimal, Decimal, Decimal | None, Decimal | None]:
-    open_p = _milli_price(getattr(raw, "open_price_milli", None), getattr(raw, "open", None), tick)
-    high_p = _milli_price(getattr(raw, "high_price_milli", None), getattr(raw, "high", None), tick)
-    low_p = _milli_price(getattr(raw, "low_price_milli", None), getattr(raw, "low", None), tick)
-    close_p = _milli_price(getattr(raw, "close_price_milli", None), getattr(raw, "close", None), tick)
+    open_p = milli_price(getattr(raw, "open_price_milli", None), getattr(raw, "open", None), tick)
+    high_p = milli_price(getattr(raw, "high_price_milli", None), getattr(raw, "high", None), tick)
+    low_p = milli_price(getattr(raw, "low_price_milli", None), getattr(raw, "low", None), tick)
+    close_p = milli_price(getattr(raw, "close_price_milli", None), getattr(raw, "close", None), tick)
     if open_p is None or high_p is None or low_p is None or close_p is None or low_p > high_p:
         raise ValueError(f"{label}价格无效。")
     lots = number(getattr(raw, "volume_lots", None))
@@ -458,7 +458,7 @@ class _OneMinuteAccumulator:
             bars = tuple(reversed(self.day_bars))
             prev_close = self.prev_close
             if prev_close is None and self.first_raw is not None:
-                prev_close = _milli_price(
+                prev_close = milli_price(
                     getattr(self.first_raw, "last_close_price_milli", None), None, price_tick(ident)
                 )
             return HistoricalIntraday(
@@ -511,7 +511,7 @@ def _accumulate_1m_page(
             acc.first_raw = raw
             continue
         acc.seen_older = True
-        acc.prev_close = _milli_price(getattr(raw, "close_price_milli", None), getattr(raw, "close", None), tick)
+        acc.prev_close = milli_price(getattr(raw, "close_price_milli", None), getattr(raw, "close", None), tick)
         break
     acc.next_offset += len(bars_raw)
 
@@ -783,7 +783,7 @@ def _intraday_from_minutes_series(
         if start in seen_starts:
             raise ValueError("历史分时点位时间重复。")
         seen_starts.add(start)
-        price = _milli_price(getattr(point, "price_milli", None), getattr(point, "price", None), tick)
+        price = milli_price(getattr(point, "price_milli", None), getattr(point, "price", None), tick)
         if price is None:
             continue
         if index_mode:
@@ -1519,36 +1519,48 @@ def _read_historical_opening_unmatched(
     *,
     transport_errors: tuple[type[BaseException], ...],
     soft_errors: tuple[type[BaseException], ...],
-) -> int | None:
+) -> tuple[int | None, Decimal | None]:
     if datetime.combine(trading_date, time(9, 25), BEIJING) > now_bj:
-        return None
+        return None, None
     code = symbol(security)
     try:
         series = budget.call(lambda client, code=code: client.auctions.series(code, date=trading_date))
         if series is None:
-            return None
+            return None, None
         check_identity(series, security)
         series_day = parse_date_value(getattr(series, "trading_date", None))
         if series_day != trading_date:
-            return None
+            return None, None
         points = getattr(series, "points", None)
         if points is None:
-            return None
+            return None, None
         max_seconds = (
             now_bj.hour * 3600 + now_bj.minute * 60 + now_bj.second + 60 if trading_date == now_bj.date() else None
         )
         final_point = select_final_morning_auction_point(points, max_time_seconds=max_seconds)
         if final_point is None:
-            return None
+            return None, None
         unmatched_lots = getattr(final_point, "unmatched_signed_raw", None)
         if type(unmatched_lots) is not int:
-            return None
-        return unmatched_lots * 100
+            return None, None
+        unmatched_shares = unmatched_lots * 100
+        if unmatched_lots == 0:
+            unmatched_amount: Decimal | None = Decimal(0)
+        else:
+            point_price = milli_price(
+                getattr(final_point, "price_milli", None),
+                getattr(final_point, "price", None),
+                price_tick(security),
+            )
+            unmatched_amount = (
+                point_price * Decimal(unmatched_lots) * 100 if point_price is not None and point_price > 0 else None
+            )
+        return unmatched_shares, unmatched_amount
     except (Rejected, *transport_errors):
         raise
     except soft_errors:
         budget.remaining()
-        return None
+        return None, None
 
 
 def _log_money_flow_failure(operation: str, exc: BaseException) -> None:
@@ -1761,6 +1773,7 @@ def read_historical_day_facts(
         opening_price: Decimal | None = None
         opening_shares: int | None = None
         opening_unmatched: int | None = None
+        opening_unmatched_amount: Decimal | None = None
         daily_flow: Decimal | None = None
         if not is_index_security(security):
             try:
@@ -1772,7 +1785,7 @@ def read_historical_day_facts(
             except soft_errors:
                 budget.remaining()
             if not opening_after_cutoff:
-                opening_unmatched = _read_historical_opening_unmatched(
+                opening_unmatched, opening_unmatched_amount = _read_historical_opening_unmatched(
                     security,
                     trading_date,
                     now_bj,
@@ -1801,6 +1814,7 @@ def read_historical_day_facts(
             opening_auction_price=opening_price,
             opening_auction_shares=opening_shares,
             opening_auction_unmatched_shares=opening_unmatched,
+            opening_auction_unmatched_amount=opening_unmatched_amount,
             daily_main_net_inflow=daily_flow,
         )
     return result

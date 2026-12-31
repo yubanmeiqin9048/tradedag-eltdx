@@ -71,6 +71,7 @@ def test_historical_day_facts_validates_securities_and_isolates_invalid_etf_dire
         assert hs300_facts.opening_auction_price is None
         assert hs300_facts.opening_auction_shares is None
         assert hs300_facts.opening_auction_unmatched_shares is None
+        assert hs300_facts.opening_auction_unmatched_amount is None
         assert hs300_facts.daily_main_net_inflow is None
     finally:
         plugin.close()
@@ -226,7 +227,12 @@ def test_historical_day_facts_delegates_share_capital_to_host_without_calling_co
         plugin.close()
 
 
-def _auction_point(time_seconds: int, unmatched_signed_raw: int, matched_volume: int = 1000) -> AuctionPoint:
+def _auction_point(
+    time_seconds: int,
+    unmatched_signed_raw: int,
+    matched_volume: int = 1000,
+    price: float = 10.0,
+) -> AuctionPoint:
     hour, rem = divmod(time_seconds, 3600)
     minute, second = divmod(rem, 60)
     return AuctionPoint(
@@ -235,8 +241,8 @@ def _auction_point(time_seconds: int, unmatched_signed_raw: int, matched_volume:
         second_raw=second,
         time_label=f"{hour:02d}:{minute:02d}:{second:02d}",
         time_seconds=time_seconds,
-        price=10.0,
-        price_milli=10000,
+        price=price,
+        price_milli=round(price * 1000),
         matched_volume=matched_volume,
         unmatched_signed_raw=unmatched_signed_raw,
         unmatched_volume=abs(unmatched_signed_raw),
@@ -321,8 +327,8 @@ def test_historical_day_facts_decodes_opening_auction_and_unmatched_filtering_af
             return _auction_series(
                 ETF_551,
                 (
-                    _auction_point(33895, 250),
-                    _auction_point(53995, -900),
+                    _auction_point(33895, 250, price=3.842),
+                    _auction_point(53995, -900, price=3.850),
                 ),
                 trading_date=date,
             )
@@ -344,18 +350,21 @@ def test_historical_day_facts_decodes_opening_auction_and_unmatched_filtering_af
         assert type(stock_facts.opening_auction_shares) is int
         assert stock_facts.opening_auction_unmatched_shares == -32000
         assert type(stock_facts.opening_auction_unmatched_shares) is int
+        assert stock_facts.opening_auction_unmatched_amount == Decimal("-320000.00")
 
         etf_facts = out[ETF_551]
         assert isinstance(etf_facts, HistoricalDayFacts)
         assert etf_facts.opening_auction_price == Decimal("3.842")
         assert etf_facts.opening_auction_shares == 15000
         assert etf_facts.opening_auction_unmatched_shares == 25000
+        assert etf_facts.opening_auction_unmatched_amount == Decimal("96050.000")
 
         idx_facts = out[HS300]
         assert isinstance(idx_facts, HistoricalDayFacts)
         assert idx_facts.opening_auction_price is None
         assert idx_facts.opening_auction_shares is None
         assert idx_facts.opening_auction_unmatched_shares is None
+        assert idx_facts.opening_auction_unmatched_amount is None
     finally:
         plugin.close()
 
@@ -383,6 +392,7 @@ def test_historical_day_facts_rejects_mismatched_auction_dates_snapshots_and_pre
         assert out_bad_open.opening_auction_price is None
         assert out_bad_open.opening_auction_shares is None
         assert out_bad_open.opening_auction_unmatched_shares == 12000
+        assert out_bad_open.opening_auction_unmatched_amount == Decimal("120000.00")
 
         client.trades.opening_match_history.return_value = Row(
             time_minutes=565,
@@ -402,6 +412,27 @@ def test_historical_day_facts_rejects_mismatched_auction_dates_snapshots_and_pre
         assert out_snapshot.opening_auction_price is None
         assert out_snapshot.opening_auction_shares is None
         assert out_snapshot.opening_auction_unmatched_shares is None
+        assert out_snapshot.opening_auction_unmatched_amount is None
+
+        client.auctions.series.return_value = _auction_series(
+            STOCK,
+            (_auction_point(33900, 0, price=0.0),),
+            trading_date=target_day,
+        )
+        out_zero = cap.historical_day_facts((STOCK,), target_day, END)[STOCK]
+        assert isinstance(out_zero, HistoricalDayFacts)
+        assert out_zero.opening_auction_unmatched_shares == 0
+        assert out_zero.opening_auction_unmatched_amount == Decimal(0)
+
+        client.auctions.series.return_value = _auction_series(
+            STOCK,
+            (_auction_point(33900, 50, price=0.0),),
+            trading_date=target_day,
+        )
+        out_no_price = cap.historical_day_facts((STOCK,), target_day, END)[STOCK]
+        assert isinstance(out_no_price, HistoricalDayFacts)
+        assert out_no_price.opening_auction_unmatched_shares == 5000
+        assert out_no_price.opening_auction_unmatched_amount is None
     finally:
         plugin.close()
 
@@ -418,6 +449,7 @@ def test_historical_day_facts_rejects_mismatched_auction_dates_snapshots_and_pre
         assert out_early.opening_auction_price is None
         assert out_early.opening_auction_shares is None
         assert out_early.opening_auction_unmatched_shares is None
+        assert out_early.opening_auction_unmatched_amount is None
         pre_open_client.trades.opening_match_history.assert_not_called()
         pre_open_client.auctions.series.assert_not_called()
     finally:
@@ -622,6 +654,7 @@ def test_historical_day_facts_isolates_per_security_per_subfeature_soft_failures
         assert star_facts.opening_auction_price is None
         assert star_facts.opening_auction_shares is None
         assert star_facts.opening_auction_unmatched_shares == -8000
+        assert star_facts.opening_auction_unmatched_amount == Decimal("-80000.00")
         assert star_facts.daily_main_net_inflow == Decimal(0)
 
         chinext_facts = out[CHINEXT]
@@ -633,6 +666,7 @@ def test_historical_day_facts_isolates_per_security_per_subfeature_soft_failures
         assert chinext_facts.opening_auction_price == Decimal("20.10")
         assert chinext_facts.opening_auction_shares == 5000
         assert chinext_facts.opening_auction_unmatched_shares is None
+        assert chinext_facts.opening_auction_unmatched_amount is None
         assert chinext_facts.daily_main_net_inflow is None
         client.corporate.capital_changes.assert_not_called()
         client.corporate.finance_batch.assert_not_called()

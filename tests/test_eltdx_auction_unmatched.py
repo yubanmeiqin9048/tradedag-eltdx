@@ -107,28 +107,28 @@ def test_open_auction_unmatched_reads_sell_buy_zero_and_zero_matched_without_req
         out = cap.quotes(
             (s_sell, s_buy, s_zero, s_no_match),
             clock.now() + timedelta(seconds=30),
-            fields=("last", "auction_unmatched_shares", "auction_unmatched_ratio"),
+            fields=("last", "auction_unmatched_amount", "auction_unmatched_ratio"),
         )
         q_sell = out[s_sell]
         assert isinstance(q_sell, Quote)
         assert q_sell.open == Decimal("8.08")
-        assert q_sell.auction_unmatched_shares == Decimal(-35000)
+        assert q_sell.auction_unmatched_amount == Decimal("-285250.00")
         assert q_sell.auction_unmatched_ratio == Decimal("-0.035")
 
         q_buy = out[s_buy]
         assert isinstance(q_buy, Quote)
-        assert q_buy.auction_unmatched_shares == Decimal(20000)
+        assert q_buy.auction_unmatched_amount == Decimal("30040000.00")
         assert q_buy.auction_unmatched_ratio == Decimal("0.04")
 
         q_zero = out[s_zero]
         assert isinstance(q_zero, Quote)
-        assert q_zero.auction_unmatched_shares == Decimal(0)
+        assert q_zero.auction_unmatched_amount == Decimal(0)
         assert q_zero.auction_unmatched_ratio == Decimal(0)
 
         q_no_match = out[s_no_match]
         assert isinstance(q_no_match, Quote)
         assert q_no_match.open is None
-        assert q_no_match.auction_unmatched_shares == Decimal(-12000)
+        assert q_no_match.auction_unmatched_amount == Decimal("-120000.00")
         assert q_no_match.auction_unmatched_ratio is None
     finally:
         plugin.close()
@@ -168,17 +168,17 @@ def test_open_auction_unmatched_ignores_afternoon_points_and_handles_etf_and_ind
         out = cap.quotes(
             (etf, index),
             clock.now() + timedelta(seconds=30),
-            fields=("last", "auction_unmatched_shares", "auction_unmatched_ratio"),
+            fields=("last", "auction_unmatched_amount", "auction_unmatched_ratio"),
         )
         client.auctions.series.assert_called_once_with("sh510300")
         q_etf = out[etf]
         assert isinstance(q_etf, Quote)
-        assert q_etf.auction_unmatched_shares == Decimal(-100000)
+        assert q_etf.auction_unmatched_amount == Decimal("-411200.000")
         assert q_etf.auction_unmatched_ratio == Decimal("-0.05")
 
         q_index = out[index]
         assert isinstance(q_index, Quote)
-        assert q_index.auction_unmatched_shares is None
+        assert q_index.auction_unmatched_amount is None
         assert q_index.auction_unmatched_ratio is None
     finally:
         plugin.close()
@@ -192,11 +192,12 @@ def test_open_auction_unmatched_skips_before_0925_and_when_unrequested() -> None
         res_early = cap.quotes(
             (STOCK,),
             early.now() + timedelta(seconds=30),
-            fields=("last", "auction_unmatched_shares", "auction_unmatched_ratio"),
+            fields=("last", "auction_amount", "auction_unmatched_amount", "auction_unmatched_ratio"),
         )
         q_early = res_early[STOCK]
         assert isinstance(q_early, Quote)
-        assert q_early.auction_unmatched_shares is None
+        assert q_early.auction_amount is None
+        assert q_early.auction_unmatched_amount is None
         assert q_early.auction_unmatched_ratio is None
         client.auctions.series.assert_not_called()
 
@@ -272,21 +273,21 @@ def test_open_auction_unmatched_soft_errors_attach_field_problems_without_breaki
         out = cap.quotes(
             (STOCK, other),
             END,
-            fields=("last", "auction_unmatched_shares", "auction_unmatched_ratio"),
+            fields=("last", "auction_unmatched_amount", "auction_unmatched_ratio"),
         )
         q_bad = out[STOCK]
         assert isinstance(q_bad, Quote)
         assert q_bad.last == Decimal("8.4")
-        assert q_bad.auction_unmatched_shares is None
+        assert q_bad.auction_unmatched_amount is None
         assert q_bad.auction_unmatched_ratio is None
         assert {p.field for p in q_bad.problems if p.code == "read_failed"} == {
-            "auction_unmatched_shares",
+            "auction_unmatched_amount",
             "auction_unmatched_ratio",
         }
 
         q_ok = out[other]
         assert isinstance(q_ok, Quote)
-        assert q_ok.auction_unmatched_shares == Decimal(-25000)
+        assert q_ok.auction_unmatched_amount == Decimal("-203750.00")
         assert q_ok.auction_unmatched_ratio == Decimal("-0.05")
         assert q_ok.problems == ()
 
@@ -297,5 +298,113 @@ def test_open_auction_unmatched_soft_errors_attach_field_problems_without_breaki
         q_mismatch = cap.quotes((STOCK,), END, fields=("auction_unmatched_ratio",))[STOCK]
         assert isinstance(q_mismatch, Quote)
         assert {p.field for p in q_mismatch.problems if p.code == "read_failed"} == {"auction_unmatched_ratio"}
+
+        client.auctions.series.side_effect = EltdxError("auction amount series error")
+        q_amount_only = cap.quotes((STOCK,), END, fields=("last", "auction_amount"))[STOCK]
+        assert isinstance(q_amount_only, Quote)
+        assert q_amount_only.last == Decimal("8.4")
+        assert q_amount_only.auction_amount is None
+        assert q_amount_only.problems == ()
+    finally:
+        plugin.close()
+
+
+def test_open_auction_amount_uses_single_series_packet_without_trades_today() -> None:
+    s_snap_amt = Security("SZ", "000001")
+    s_fallback = Security("SH", "600519")
+    s_mismatch = Security("SZ", "000002")
+    s_zero_price = Security("SH", "600000")
+
+    client = sdk()
+    client.quotes.get_snapshots.return_value = [
+        Row(
+            exchange="sz",
+            code="000001",
+            market_id=0,
+            last_price=8.40,
+            pre_close_price=8.00,
+            open_price=8.08,
+            open_amount_yuan=808000.0,
+        ),
+        Row(
+            exchange="sh",
+            code="600519",
+            market_id=1,
+            last_price=1500.0,
+            pre_close_price=1490.0,
+            open_price=1505.0,
+        ),
+        Row(
+            exchange="sz",
+            code="000002",
+            market_id=0,
+            last_price=7.10,
+            pre_close_price=7.00,
+            open_price=7.05,
+            open_amount_yuan=999999.0,
+        ),
+        Row(
+            exchange="sh",
+            code="600000",
+            market_id=1,
+            last_price=10.00,
+            pre_close_price=10.00,
+            open_price=10.00,
+        ),
+    ]
+    series_map = {
+        "sz000001": _series(
+            s_snap_amt,
+            (_point(time_seconds=9 * 3600 + 25 * 60, matched_volume=1000, unmatched_signed_raw=-200, price=8.08),),
+        ),
+        "sh600519": _series(
+            s_fallback,
+            (_point(time_seconds=9 * 3600 + 25 * 60, matched_volume=50, unmatched_signed_raw=10, price=1505.0),),
+        ),
+        "sz000002": _series(
+            s_mismatch,
+            (_point(time_seconds=9 * 3600 + 25 * 60, matched_volume=500, unmatched_signed_raw=0, price=7.06),),
+        ),
+        "sh600000": _series(
+            s_zero_price,
+            (_point(time_seconds=9 * 3600 + 25 * 60, matched_volume=0, unmatched_signed_raw=-100, price=0.0),),
+        ),
+    }
+    client.auctions.series.side_effect = lambda code: series_map[code]
+
+    clock = Clock(datetime(2026, 11, 20, 9, 25, 30, tzinfo=BEIJING))
+    plugin, cap = open_capability(clock, client)
+    try:
+        out = cap.quotes(
+            (s_snap_amt, s_fallback, s_mismatch, s_zero_price),
+            clock.now() + timedelta(seconds=30),
+            fields=("auction_amount", "auction_unmatched_amount", "auction_unmatched_ratio"),
+        )
+        client.trades.today.assert_not_called()
+        assert client.auctions.series.call_count == 4
+
+        q_snap = out[s_snap_amt]
+        assert isinstance(q_snap, Quote)
+        assert q_snap.auction_amount == Decimal("808000.0")
+        assert q_snap.auction_unmatched_amount == Decimal("-161600.00")
+        assert q_snap.auction_unmatched_ratio == Decimal("-0.2")
+
+        q_fb = out[s_fallback]
+        assert isinstance(q_fb, Quote)
+        assert q_fb.auction_amount == Decimal("7525000.00")
+        assert q_fb.auction_unmatched_amount == Decimal("1505000.00")
+        assert q_fb.auction_unmatched_ratio == Decimal("0.2")
+
+        q_mis = out[s_mismatch]
+        assert isinstance(q_mis, Quote)
+        assert q_mis.auction_amount is None
+        assert q_mis.auction_unmatched_amount == Decimal(0)
+        assert q_mis.auction_unmatched_ratio == Decimal(0)
+
+        q_zero_p = out[s_zero_price]
+        assert isinstance(q_zero_p, Quote)
+        assert q_zero_p.auction_amount is None
+        assert q_zero_p.auction_unmatched_amount is None
+        assert q_zero_p.auction_unmatched_ratio is None
     finally:
         plugin.close()

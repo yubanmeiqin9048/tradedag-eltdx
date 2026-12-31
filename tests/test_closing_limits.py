@@ -39,7 +39,7 @@ def test_closed_day_compares_unadjusted_cents_without_inventing_event_details(cl
         facts = cap.facts((STOCK,), END, fields=("upper_limit", "lower_limit"))[STOCK]
         assert isinstance(facts, SecurityFacts)
         assert basis.upper_limit == facts.upper_limit == Decimal("11.00")
-        assert basis.reference == 10 and basis.ratio_pct == 10 and not basis.adjusted
+        assert basis.reference == 10 and basis.ratio == Decimal("0.10") and not basis.adjusted
         assert client.bars.get.call_args.kwargs["adjust"] == "none"
     finally:
         plugin.close()

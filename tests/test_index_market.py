@@ -44,7 +44,7 @@ def test_index_quote_skips_depth_and_facts_skips_limits(index_sec: Security) -> 
         assert quote.security.name == "基准指数"
         assert quote.last == Decimal("3900.0")
         assert quote.previous_close == Decimal("4000.0")
-        assert quote.change_pct == Decimal("-2.5")
+        assert quote.change_rate == Decimal("-0.025")
         assert quote.bids == ()
         assert quote.asks == ()
         assert quote.problems == ()
@@ -70,7 +70,7 @@ def test_quotes_and_facts_support_mixed_ordinary_stocks_and_indices() -> None:
     mac_reader = Mock(return_value={STOCK: {"buy_price_limit": 11.0, "sell_price_limit": 9.0}})
     plugin, cap = open_capability(Clock(), client, mac_reader=mac_reader)
     try:
-        result = cap.quotes((STOCK, HS300, CHINEXT), END, fields=("last", "change_pct"))
+        result = cap.quotes((STOCK, HS300, CHINEXT), END, fields=("last", "change_rate"))
         stock_quote = result[STOCK]
         assert isinstance(stock_quote, Quote)
         assert stock_quote.last == Decimal("10.5")
@@ -80,7 +80,7 @@ def test_quotes_and_facts_support_mixed_ordinary_stocks_and_indices() -> None:
         assert hs300_quote.problems == ()
         chinext_quote = result[CHINEXT]
         assert isinstance(chinext_quote, Quote)
-        assert chinext_quote.change_pct == Decimal(5)
+        assert chinext_quote.change_rate == Decimal("0.05")
 
         facts_res = cap.facts((STOCK, HS300, CHINEXT), END, fields=("upper_limit", "lower_limit"))
         stock_facts = facts_res[STOCK]

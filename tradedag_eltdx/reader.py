@@ -80,6 +80,9 @@ from .historical import (
     indexed_records as _indexed,
 )
 from .historical import (
+    milli_price as _milli_price,
+)
+from .historical import (
     parse_date_value as _date_value,
 )
 from .historical import (
@@ -111,7 +114,8 @@ def _validate_directory_row(security: Security, row: Any) -> None:
 _FINANCE_FIELDS = {"circulating_shares", "total_shares", "listing_date"}
 _DIRECTORY_INFO_FIELDS = {"name", "ordinary_a_share", "exchange_traded_etf", "t_plus_zero"}
 _LIMIT_FIELDS = {"upper_limit", "lower_limit"}
-_AUCTION_UNMATCHED_FIELDS = {"auction_unmatched_shares", "auction_unmatched_ratio"}
+_AUCTION_UNMATCHED_FIELDS = {"auction_unmatched_amount", "auction_unmatched_ratio"}
+_AUCTION_SERIES_FIELDS = {"auction_amount", "auction_unmatched_amount", "auction_unmatched_ratio"}
 _ADJUST = {"none": "none", "forward": "qfq", "backward": "hfq"}
 _IOPV_QUANT = Decimal("0.0001")
 _MAC_MARKETS: dict[str, int] = {"SZ": 0, "SH": 1}
@@ -152,7 +156,7 @@ def _limit_read_problems(security: Security) -> list[Problem]:
 def _auction_unmatched_read_problems(security: Security, requested: set[str]) -> list[Problem]:
     return [
         Problem("read_failed", "开盘集合竞价未匹配数据读取失败。", subject=security, field=field)
-        for field in ("auction_unmatched_shares", "auction_unmatched_ratio")
+        for field in ("auction_unmatched_amount", "auction_unmatched_ratio")
         if field in requested
     ]
 
@@ -586,7 +590,14 @@ class EltdxMarketCapability(MarketCapability):
                 events.append(LimitEvent(observed, day, status))
                 basis.append(
                     LimitBasis(
-                        observed, day, sessions[i - 1], reference, ratio, upper, current.close, bool(daily_actions)
+                        observed,
+                        day,
+                        sessions[i - 1],
+                        reference,
+                        Decimal(ratio) / Decimal(100),
+                        upper,
+                        current.close,
+                        bool(daily_actions),
                     )
                 )
             return LimitEvents(replace(self._stamp(), limit_basis=tuple(basis)), frozenset(), tuple(events))
@@ -678,7 +689,7 @@ class EltdxMarketCapability(MarketCapability):
         opening = actual_open if evidence.received_at.astimezone(BEIJING).time() >= time(9, 25) else None
         previous = number(getattr(raw, "pre_close_price", None), price=True)
         last = number(getattr(raw, "last_price", None), price=True)
-        pct = (last / previous - 1) * 100 if previous and last else None
+        change_rate = (last / previous - 1) if previous and last else None
         name = info.name if info is not None else None
         lots = number(getattr(raw, "total_hand", None))
         return Quote(
@@ -687,7 +698,7 @@ class EltdxMarketCapability(MarketCapability):
             last,
             opening,
             previous,
-            pct,
+            change_rate,
             (),
             (),
             None,
@@ -799,9 +810,11 @@ class EltdxMarketCapability(MarketCapability):
         stop: StopSignal | None = None,
     ) -> dict[Security, Quote | Problem]:
         """
-        按每批最多 80 只证券批量读取实时快照；请求字段含 `"book"` 时同步读取非指数标的五档盘口，
-        含 `"iopv"` 时按需批量读取在围场内 ETF 的实时参考净值，含 `"main_net_inflow"` 时于 09:30 后批量读取当日资金流，
-        含 `"auction_unmatched_shares"` 或 `"auction_unmatched_ratio"` 时于 09:25 后按需读取开盘集合竞价末点未匹配数据。
+        按每批最多 80 只证券批量读取实时快照（`market` v8，涨跌幅 `change_rate` 为比例口径）；
+        请求字段含 `"book"` 时同步读取非指数标的五档盘口，含 `"iopv"` 时按需批量读取在围场内 ETF 的实时参考净值，
+        含 `"main_net_inflow"` 时于 09:30 后批量读取当日资金流，
+        含 `"auction_amount"`、`"auction_unmatched_amount"` 或 `"auction_unmatched_ratio"` 时于 09:25 后
+        按单次 `auctions.series` 报文读取开盘集合竞价末点金额与未匹配数据。
         成员级缺失、不支持或字段软失败隔离为 `Problem`，公共读取失败或超时抛 Rejected。
         """
         supported, rejected = _partition_supported(securities)
@@ -812,6 +825,7 @@ class EltdxMarketCapability(MarketCapability):
         field_set = set(fields)
         need_book = "book" in field_set
         need_iopv = "iopv" in field_set
+        auction_fields = _AUCTION_SERIES_FIELDS.intersection(field_set)
         unmatched_fields = _AUCTION_UNMATCHED_FIELDS.intersection(field_set)
 
         def collect(budget: Budget) -> dict[Security, Quote | Problem]:
@@ -944,28 +958,30 @@ class EltdxMarketCapability(MarketCapability):
                                 )
                             else:
                                 quote = replace(quote, bids=bids, asks=asks, book_stamp=book_stamp_base)
-                    if {"auction_price", "auction_amount"}.intersection(field_set) and quote.open is not None:
-                        final = self._auction(security, day, "open", budget)
-                        if final.price == quote.open:
-                            quote = replace(
-                                quote,
-                                auction_price=quote.open,
-                                auction_amount=number(getattr(records[security], "open_amount_yuan", None)),
+                    if auction_fields and received_at.astimezone(BEIJING).time() >= time(9, 25):
+                        auction_amount, unmatched_amount, unmatched_ratio, auction_failed = (
+                            self._read_open_auction_series(
+                                security,
+                                day,
+                                received_at,
+                                quote.open,
+                                records[security],
+                                auction_fields,
+                                budget,
                             )
-                    if unmatched_fields and received_at.astimezone(BEIJING).time() >= time(9, 25):
-                        unmatched_shares, unmatched_ratio, unmatched_failed = self._read_open_auction_imbalance(
-                            security, day, received_at, budget
                         )
-                        if unmatched_failed:
+                        if auction_failed:
+                            if unmatched_fields:
+                                quote = replace(
+                                    quote,
+                                    problems=quote.problems
+                                    + tuple(_auction_unmatched_read_problems(security, unmatched_fields)),
+                                )
+                        elif auction_amount is not None or unmatched_amount is not None or unmatched_ratio is not None:
                             quote = replace(
                                 quote,
-                                problems=quote.problems
-                                + tuple(_auction_unmatched_read_problems(security, unmatched_fields)),
-                            )
-                        elif unmatched_shares is not None or unmatched_ratio is not None:
-                            quote = replace(
-                                quote,
-                                auction_unmatched_shares=unmatched_shares,
+                                auction_amount=auction_amount,
+                                auction_unmatched_amount=unmatched_amount,
                                 auction_unmatched_ratio=unmatched_ratio,
                             )
                     if "main_net_inflow" in field_set and received_at.astimezone(BEIJING).time() >= time(9, 30):
@@ -984,9 +1000,16 @@ class EltdxMarketCapability(MarketCapability):
 
         return self._slot.run(deadline, collect, stop=stop)
 
-    def _read_open_auction_imbalance(
-        self, security: Security, day: date, received_at: datetime, budget: Budget
-    ) -> tuple[Decimal | None, Decimal | None, bool]:
+    def _read_open_auction_series(
+        self,
+        security: Security,
+        day: date,
+        received_at: datetime,
+        open_price: Decimal | None,
+        raw_snapshot: Any,
+        requested: set[str],
+        budget: Budget,
+    ) -> tuple[Decimal | None, Decimal | None, Decimal | None, bool]:
         code = symbol(security)
         try:
             series = budget.call(lambda client, code=code: client.auctions.series(code))
@@ -998,24 +1021,46 @@ class EltdxMarketCapability(MarketCapability):
                 raise ValueError("开盘集合竞价明细缺少点位序列。")
             series_day = getattr(series, "trading_date", None)
             if series_day not in (None, day):
-                return None, None, False
+                return None, None, None, False
             if series_day is None and self._session_date(budget) != day:
-                return None, None, False
+                return None, None, None, False
             now_bj = received_at.astimezone(BEIJING)
             max_seconds = now_bj.hour * 3600 + now_bj.minute * 60 + now_bj.second + 60
             final_point = select_final_morning_auction_point(points, max_time_seconds=max_seconds)
             if final_point is None:
-                return None, None, False
+                return None, None, None, False
             unmatched_lots = getattr(final_point, "unmatched_signed_raw", None)
             matched_lots = getattr(final_point, "matched_volume", None)
             if type(unmatched_lots) is not int or type(matched_lots) is not int or matched_lots < 0:
                 raise ValueError("开盘集合竞价未匹配字段格式无效。")
-            unmatched_shares = Decimal(unmatched_lots) * 100
-            unmatched_ratio = Decimal(unmatched_lots) / Decimal(matched_lots) if matched_lots > 0 else None
-            return unmatched_shares, unmatched_ratio, False
+            point_price = _milli_price(
+                getattr(final_point, "price_milli", None),
+                getattr(final_point, "price", None),
+                price_tick(security),
+            )
+            auction_amount: Decimal | None = None
+            if (
+                "auction_amount" in requested
+                and matched_lots > 0
+                and open_price is not None
+                and point_price is not None
+                and point_price == open_price
+            ):
+                raw_amt = number(getattr(raw_snapshot, "open_amount_yuan", None))
+                auction_amount = raw_amt if raw_amt is not None else point_price * Decimal(matched_lots) * 100
+            unmatched_amount: Decimal | None = None
+            if "auction_unmatched_amount" in requested:
+                if unmatched_lots == 0:
+                    unmatched_amount = Decimal(0)
+                elif point_price is not None and point_price > 0:
+                    unmatched_amount = point_price * Decimal(unmatched_lots) * 100
+            unmatched_ratio: Decimal | None = None
+            if "auction_unmatched_ratio" in requested and matched_lots > 0:
+                unmatched_ratio = Decimal(unmatched_lots) / Decimal(matched_lots)
+            return auction_amount, unmatched_amount, unmatched_ratio, False
         except self._soft_errors:
             budget.remaining()
-            return None, None, True
+            return None, None, None, True
 
     def _read_mac_fields(
         self, securities: tuple[Security, ...], fields: tuple[str, ...], budget: Budget

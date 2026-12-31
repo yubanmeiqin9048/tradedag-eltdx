@@ -236,6 +236,20 @@ def test_auction_and_quotes_scale_0fc5_price_acc_raw_by_security_tick(
     client.trades.today.return_value = TradePage(
         security.market.lower(), int(security.market == "SH"), security.code, 0, 1800, (tick,)
     )
+    client.auctions.series.return_value = Row(
+        exchange=security.market.lower(),
+        code=security.code,
+        trading_date=day,
+        points=(
+            Row(
+                time_seconds=9 * 3600 + 25 * 60,
+                price=float(expected_price),
+                price_milli=round(float(expected_price) * 1000),
+                matched_volume=83,
+                unmatched_signed_raw=0,
+            ),
+        ),
+    )
     client.quotes.get_snapshots.return_value = [
         Row(
             exchange=security.market.lower(),
@@ -254,10 +268,11 @@ def test_auction_and_quotes_scale_0fc5_price_acc_raw_by_security_tick(
         assert auction.price == expected_price
         assert auction.shares == 8300
 
-        quote = cap.quotes((security,), END, fields=("auction_price", "auction_amount"))[security]
+        client.trades.today.reset_mock()
+        quote = cap.quotes((security,), END, fields=("auction_amount",))[security]
         assert isinstance(quote, Quote)
+        client.trades.today.assert_not_called()
         assert quote.open == expected_price
-        assert quote.auction_price == expected_price
         assert quote.auction_amount == Decimal("10242.2")
     finally:
         plugin.close()

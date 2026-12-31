@@ -223,15 +223,27 @@ def test_auction_and_flow_require_same_day_records(offset: int) -> None:
     day = START.date() - timedelta(days=offset)
     client.session.heartbeat.return_value = Row(server_date=day)
     client.quotes.get_snapshots.return_value = [record(open_price=10, open_amount_yuan=83000)]
-    client.trades.today.return_value = TradePage("sz", 0, "000001", 0, 1800, (_tick(565, "opening_match"),))
+    client.auctions.series.return_value = Row(
+        exchange="sz",
+        code="000001",
+        trading_date=None,
+        points=(
+            Row(
+                time_seconds=9 * 3600 + 25 * 60,
+                price=10.0,
+                price_milli=10000,
+                matched_volume=83,
+                unmatched_signed_raw=0,
+            ),
+        ),
+    )
     client.money_flow.daily.return_value = Row(full_code="sz000001", records=[Row(date=day, main_net=-2400)])
     plugin, cap = open_capability(Clock(), client)
     try:
         quote = cap.quotes((STOCK,), END, fields=("auction_amount", "main_net_inflow"))[STOCK]
         assert isinstance(quote, Quote)
-        assert (quote.auction_price, quote.auction_amount, quote.main_net_inflow) == (
-            (None, None, None) if offset else (10, 83000, -2400)
-        )
+        client.trades.today.assert_not_called()
+        assert (quote.auction_amount, quote.main_net_inflow) == ((None, None) if offset else (83000, -2400))
         assert (quote.flow_stamp is None) == bool(offset)
     finally:
         plugin.close()
@@ -401,11 +413,11 @@ def test_quote_native_responses_units_separate_stamps_and_single_retry() -> None
     try:
         first = cap.quotes((STOCK,), END, fields=("book",))[STOCK]
         assert isinstance(first, Quote)
-        assert (first.last, first.open, first.previous_close, first.change_pct) == (
+        assert (first.last, first.open, first.previous_close, first.change_rate) == (
             Decimal("8.4"),
             Decimal("8.08"),
             8,
-            5,
+            Decimal("0.05"),
         )
         assert [(b.rank, b.shares) for b in first.bids] == [(1, 112), (3, 100)]
         assert first.asks == () and first.book_stamp and first.stamp != first.book_stamp
@@ -1083,7 +1095,15 @@ def test_failed_dedicated_subpool_resets_without_rebuilding_main_client() -> Non
             exchange="sz",
             code="000001",
             trading_date=START.date(),
-            points=(Row(time_seconds=9 * 3600 + 25 * 60, unmatched_signed_raw=10, matched_volume=100),),
+            points=(
+                Row(
+                    time_seconds=9 * 3600 + 25 * 60,
+                    price=10.0,
+                    price_milli=10000,
+                    unmatched_signed_raw=10,
+                    matched_volume=100,
+                ),
+            ),
         )
 
     def reset_auction() -> None:
@@ -1103,9 +1123,9 @@ def test_failed_dedicated_subpool_resets_without_rebuilding_main_client() -> Non
 
     plugin, cap = open_capability(Clock(), client_factory=factory)
     try:
-        quote = cap.quotes((STOCK,), END, fields=("last", "auction_unmatched_shares"))[STOCK]
+        quote = cap.quotes((STOCK,), END, fields=("last", "auction_unmatched_amount"))[STOCK]
         assert isinstance(quote, Quote)
-        assert quote.auction_unmatched_shares == Decimal(1000)
+        assert quote.auction_unmatched_amount == Decimal(10000)
         client.auctions._close.assert_called_once_with()
         assert factory_calls == 1
 
