@@ -51,7 +51,6 @@ def sdk() -> Mock:
     client.quotes.get_depth.return_value = Row(records=[record(buy_levels=bids, sell_levels=[])])
     client.codes.list.return_value = [record(name="普通股", category="a_share")]
     client.codes.list.side_effect = lambda market, start=0, limit=1600: [] if start else DEFAULT
-    client.limits.scan_special.return_value = []
     client.trades.history_batch.side_effect = lambda code, trading_date, start=0, count=1800: Row(
         exchange=code[:2],
         market_id=int(code.startswith("sh")),

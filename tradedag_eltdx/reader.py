@@ -117,8 +117,8 @@ _IOPV_QUANT = Decimal("0.0001")
 _MAC_MARKETS: dict[str, int] = {"SZ": 0, "SH": 1}
 _EXCHANGE_BY_ID: dict[int, Literal["SH", "SZ"]] = {0: "SZ", 1: "SH"}
 _MAC_BATCH_SIZE = 80
+_MAC_REQUEST_TIMEOUT = 2.5
 _T0_TAG_BIT = 0x80000
-_STAR_ETF_CODE_PREFIXES = ("588", "589")
 _UNPRICED_NAME_PREFIXES = ("N", "C", "S")
 
 
@@ -211,15 +211,6 @@ def _ratio(security: Security, name: str | None, ordinary: bool | None, day: dat
     return 10
 
 
-def _etf_ratio(security: Security, name: str | None, etf: bool | None) -> int | None:
-    label = (name or "").strip().upper()
-    if etf is not True or not label or "退" in label or label.startswith(_UNPRICED_NAME_PREFIXES):
-        return None
-    if security.market == "SH" and security.code.startswith(_STAR_ETF_CODE_PREFIXES):
-        return 20
-    return 10
-
-
 def _derived(previous: Decimal | None, ratio: int | None, *, tick: Decimal = _CENT) -> Prices:
     if ratio is None or previous is None or not previous.is_finite() or previous <= 0:
         return None, None
@@ -273,31 +264,44 @@ def _parse_t_plus_zero(fields: dict[str, Any] | None) -> bool | None:
     return bool(flags & _T0_TAG_BIT)
 
 
+def _parse_etf_limits(fields: dict[str, Any] | None, tick: Decimal) -> Prices:
+    if not fields:
+        return None, None
+    upper = _parse_positive_decimal(fields.get("buy_price_limit"), tick)
+    lower = _parse_positive_decimal(fields.get("sell_price_limit"), tick)
+    if upper is not None and lower is not None and lower <= upper:
+        return upper, lower
+    return None, None
+
+
 def native_mac_reader() -> MacQuoteReader:
     """
-    惰性加载 MAC 自定义字段报价（0x122B），按每批最多 80 只证券读取标签位与实时 IOPV。
+    惰性加载 MAC 自定义字段报价（0x122B），按每批最多 80 只证券读取标签位、实时 IOPV 与当日涨跌停价。
 
     :return: 按证券列表、字段集合与预算查询 MAC 报价字段的函数。
     """
     hosts = cycle(())
-    hosts_initialized = False
+    current_host: str | None = None
 
     def read_mac(
         securities: tuple[Security, ...],
         fields: tuple[str, ...],
         budget: Budget,
     ) -> dict[Security, dict[str, Any]]:
-        nonlocal hosts, hosts_initialized
+        nonlocal hosts, current_host
         from eltdx import mac
         from eltdx.mac.commands import SymbolQuotesCmd
         from eltdx.mac.hosts import MAC_HOSTS, MAC_PORT
 
-        if not hosts_initialized:
+        if current_host is None:
             hosts = cycle(MAC_HOSTS)
-            hosts_initialized = True
+            current_host = next(hosts)
         bits = []
         if "t_plus_zero" in fields:
             bits.append(mac.FieldBit.STOCK_TAG_FLAGS)
+        if "limits" in fields:
+            bits.append(mac.FieldBit.BUY_PRICE_LIMIT)
+            bits.append(mac.FieldBit.SELL_PRICE_LIMIT)
         if "iopv" in fields:
             bits.append(mac.FieldBit.IOPV)
         if not securities or not bits:
@@ -306,20 +310,27 @@ def native_mac_reader() -> MacQuoteReader:
         expected = set(securities)
 
         def collect() -> dict[Security, dict[str, Any]]:
+            nonlocal current_host
+            assert current_host is not None
+            host = current_host
             parsed: dict[Security, dict[str, Any]] = {}
-            with mac.MacConnection(next(hosts), MAC_PORT, min(REQUEST_TIMEOUT, budget.remaining())) as connection:
-                for offset in range(0, len(securities), _MAC_BATCH_SIZE):
-                    budget.remaining()
-                    batch = securities[offset : offset + _MAC_BATCH_SIZE]
-                    stocks = [(_MAC_MARKETS[sec.market], sec.code) for sec in batch]
-                    rows = connection.execute(SymbolQuotesCmd(stocks, selection))
-                    for row in rows:
-                        market = _EXCHANGE_BY_ID.get(row.market)
-                        if market is None or not isinstance(row.code, str) or len(row.code) != 6:
-                            continue
-                        ident = Security(market, row.code)
-                        if ident in expected:
-                            parsed[ident] = dict(row.fields)
+            try:
+                with mac.MacConnection(host, MAC_PORT, min(_MAC_REQUEST_TIMEOUT, budget.remaining())) as connection:
+                    for offset in range(0, len(securities), _MAC_BATCH_SIZE):
+                        budget.remaining()
+                        batch = securities[offset : offset + _MAC_BATCH_SIZE]
+                        stocks = [(_MAC_MARKETS[sec.market], sec.code) for sec in batch]
+                        rows = connection.execute(SymbolQuotesCmd(stocks, selection))
+                        for row in rows:
+                            market = _EXCHANGE_BY_ID.get(row.market)
+                            if market is None or not isinstance(row.code, str) or len(row.code) != 6:
+                                continue
+                            ident = Security(market, row.code)
+                            if ident in expected:
+                                parsed[ident] = dict(row.fields)
+            except BaseException:
+                current_host = next(hosts)
+                raise
             return parsed
 
         return budget.read(collect)
@@ -403,7 +414,6 @@ class EltdxMarketCapability(MarketCapability):
         self._mac_reader = mac_reader
         self._belong_board_reader = belong_board_reader
         self._directory: OrderedDict[tuple[str, date], dict[str, list[Any]]] = OrderedDict()
-        self._special_limits_cache: OrderedDict[date, dict[Security, Prices]] = OrderedDict()
 
     def _stamp(self, source_time: datetime | None = None) -> Stamp:
         return make_stamp(self.clock, source_time, source=self._source)
@@ -653,42 +663,6 @@ class EltdxMarketCapability(MarketCapability):
             return _DirectoryInfo(name or None, False, etf)
         return _DirectoryInfo(name or None, False, False)
 
-    def _special_limits(self, day: date, budget: Budget) -> dict[Security, Prices]:
-        cached = self._special_limits_cache.get(day)
-        if cached is not None:
-            self._special_limits_cache.move_to_end(day)
-            return cached
-        records = budget.call(lambda client: client.limits.scan_special())
-        parsed: dict[Security, Prices] = {}
-        for row in records:
-            exchange = getattr(row, "exchange", None)
-            code = getattr(row, "code", None)
-            if not isinstance(exchange, str) or not isinstance(code, str):
-                continue
-            market = exchange.upper()
-            if market not in {"SH", "SZ"} or market_for(code) != market:
-                continue
-            security = Security("SH" if market == "SH" else "SZ", code)
-            tick = price_tick(security)
-            upper = _parse_positive_decimal(getattr(row, "limit_up_price", None), tick)
-            lower = _parse_positive_decimal(getattr(row, "limit_down_price", None), tick)
-            if upper is not None and lower is not None and lower <= upper:
-                parsed[security] = (upper, lower)
-            else:
-                parsed[security] = (None, None)
-        self._special_limits_cache[day] = parsed
-        self._special_limits_cache.move_to_end(day)
-        while len(self._special_limits_cache) > 4:
-            self._special_limits_cache.popitem(last=False)
-        return parsed
-
-    def _read_special_limits(self, day: date, budget: Budget) -> tuple[dict[Security, Prices] | None, bool]:
-        try:
-            return self._special_limits(day, budget), False
-        except self._soft_errors:
-            budget.remaining()
-            return None, True
-
     def _ordinary_quote_directory(
         self, security: Security, day: date, budget: Budget
     ) -> tuple[_DirectoryInfo | None, list[Problem]]:
@@ -706,7 +680,7 @@ class EltdxMarketCapability(MarketCapability):
         issues: list[Problem],
         received_at: datetime | None = None,
         *,
-        special_limits: dict[Security, Prices] | None = None,
+        etf_limits: dict[Security, Prices] | None = None,
     ) -> Quote:
         evidence = self._stamp(getattr(raw, "source_time", None))
         if received_at is not None:
@@ -720,16 +694,10 @@ class EltdxMarketCapability(MarketCapability):
         if is_index_security(security) or info is None:
             upper, lower = None, None
         elif is_etf_security(security):
-            if info.exchange_traded_etf is False or special_limits is None:
+            if info.exchange_traded_etf is False or etf_limits is None:
                 upper, lower = None, None
-            elif security in special_limits:
-                upper, lower = special_limits[security]
             else:
-                upper, lower = _derived(
-                    previous,
-                    _etf_ratio(security, info.name, info.exchange_traded_etf),
-                    tick=price_tick(security),
-                )
+                upper, lower = etf_limits.get(security, (None, None))
         else:
             upper, lower = _derived(
                 previous, _ratio(security, info.name, info.ordinary_a_share, evidence.trading_date, historical=False)
@@ -898,10 +866,47 @@ class EltdxMarketCapability(MarketCapability):
                     valid_batch.append(security)
                 if not valid_batch:
                     continue
-                special_limits: dict[Security, Prices] | None = None
-                special_failed = False
-                if need_limits and any(is_etf_security(sec) for sec in valid_batch):
-                    special_limits, special_failed = self._read_special_limits(day, budget)
+                etf_mac_targets: tuple[Security, ...] = ()
+                etf_mac_target_set: set[Security] = set()
+                etf_limits: dict[Security, Prices] | None = None
+                etf_limits_failed = False
+                iopv_targets: set[Security] = set()
+                iopv_map: dict[Security, Decimal | None] = {}
+                iopv_failed = False
+                mac_fields: list[str] = []
+                if need_limits:
+                    mac_fields.append("limits")
+                if need_iopv:
+                    mac_fields.append("iopv")
+                if mac_fields:
+                    etf_mac_targets = tuple(
+                        Security(sec.market, sec.code)
+                        for sec in valid_batch
+                        if is_etf_security(sec)
+                        and ((info := names.get(sec, (None, []))[0]) is None or info.exchange_traded_etf is not False)
+                    )
+                    etf_mac_target_set = set(etf_mac_targets)
+                    if etf_mac_targets:
+                        raw_mac = self._read_mac_fields(etf_mac_targets, tuple(mac_fields), budget)
+                        if raw_mac is None:
+                            if need_limits:
+                                etf_limits_failed = True
+                            if need_iopv:
+                                iopv_targets = etf_mac_target_set
+                                iopv_failed = True
+                        else:
+                            if need_limits:
+                                etf_limits = {
+                                    sec: _parse_etf_limits(raw_mac.get(sec), price_tick(sec)) for sec in etf_mac_targets
+                                }
+                            if need_iopv:
+                                iopv_targets = etf_mac_target_set
+                                iopv_map = {
+                                    sec: _parse_positive_decimal((raw_mac.get(sec) or {}).get("iopv"), _IOPV_QUANT)
+                                    for sec in etf_mac_targets
+                                }
+                    elif need_limits:
+                        etf_limits = {}
                 codes = [market_symbol(security) for security in valid_batch]
                 response = budget.call(
                     lambda client, codes=codes: client.quotes.get_snapshots(codes, on_missing="skip")
@@ -925,19 +930,6 @@ class EltdxMarketCapability(MarketCapability):
                         except self._soft_errors:
                             budget.remaining()
                             depth_failed = True
-                if need_iopv:
-                    etf_targets = tuple(
-                        Security(sec.market, sec.code)
-                        for sec in valid_batch
-                        if sec in records
-                        and is_etf_security(sec)
-                        and ((info := names.get(sec, (None, []))[0]) is None or info.exchange_traded_etf is not False)
-                    )
-                    iopv_targets = set(etf_targets)
-                    iopv_map, iopv_failed = self._read_iopv(etf_targets, budget)
-                else:
-                    iopv_targets = set()
-                    iopv_map, iopv_failed = {}, False
                 flow_map: dict[str, Any] = {}
                 if "main_net_inflow" in field_set and received_at.astimezone(BEIJING).time() >= time(9, 30):
                     flow_targets = tuple(sec for sec in valid_batch if sec in records and not is_index_security(sec))
@@ -956,7 +948,7 @@ class EltdxMarketCapability(MarketCapability):
                         continue
                     info_entry, issues = names.get(security, (None, []))
                     issues = list(issues)
-                    if need_limits and special_failed and is_etf_security(security):
+                    if need_limits and etf_limits_failed and security in etf_mac_target_set:
                         issues.extend(_limit_read_problems(security))
                     iopv_value: Decimal | None = None
                     if security in iopv_targets:
@@ -972,7 +964,7 @@ class EltdxMarketCapability(MarketCapability):
                         info_entry,
                         issues,
                         received_at,
-                        special_limits=special_limits,
+                        etf_limits=etf_limits,
                     )
                     if iopv_value is not None:
                         quote = replace(quote, iopv=iopv_value)
@@ -1078,31 +1070,20 @@ class EltdxMarketCapability(MarketCapability):
             budget.remaining()
             return None, None, True
 
-    def _read_mac_field(
-        self, securities: tuple[Security, ...], field: str, budget: Budget
+    def _read_mac_fields(
+        self, securities: tuple[Security, ...], fields: tuple[str, ...], budget: Budget
     ) -> dict[Security, dict[str, Any]] | None:
-        if not securities or self._mac_reader is None:
+        if not securities or not fields or self._mac_reader is None:
             return {}
         try:
-            return self._mac_reader(securities, (field,), budget)
+            return self._mac_reader(securities, fields, budget)
         except (*self._soft_errors, *self._errors.transport_errors):
             budget.remaining()
             return None
 
     def _read_t_plus_zero(self, securities: tuple[Security, ...], budget: Budget) -> dict[Security, bool | None]:
-        raw = self._read_mac_field(securities, "t_plus_zero", budget) or {}
+        raw = self._read_mac_fields(securities, ("t_plus_zero",), budget) or {}
         return {security: _parse_t_plus_zero(raw.get(security)) for security in securities}
-
-    def _read_iopv(
-        self, securities: tuple[Security, ...], budget: Budget
-    ) -> tuple[dict[Security, Decimal | None], bool]:
-        raw = self._read_mac_field(securities, "iopv", budget)
-        if raw is None:
-            return {}, True
-        return {
-            security: _parse_positive_decimal((raw.get(security) or {}).get("iopv"), _IOPV_QUANT)
-            for security in securities
-        }, False
 
     def facts(
         self,
