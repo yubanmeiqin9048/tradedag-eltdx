@@ -1,8 +1,10 @@
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from threading import Event
 from typing import Any
 
 from tradedag_sdk import (
@@ -11,9 +13,11 @@ from tradedag_sdk import (
     CorporateAction,
     HistoricalDailyBar,
     HistoricalDailyBars,
-    HistoricalDayFacts,
+    HistoricalDailyMoneyFlow,
+    HistoricalDailyMoneyFlows,
     HistoricalIntraday,
     HistoricalMinuteBar,
+    HistoricalOpeningAuction,
     HistoricalTradeKind,
     HistoricalTrades,
     HistoricalTradeSide,
@@ -39,15 +43,13 @@ type ShareCapitalPair = tuple[Decimal | None, Decimal | None]
 CENT = Decimal("0.01")
 OPEN_AUCTION_START_SECONDS = 9 * 3600 + 15 * 60
 OPEN_AUCTION_END_SECONDS = 9 * 3600 + 26 * 60
-STAR_MARKET_CODE_PREFIX = "688"
-CHINEXT_CODE_PREFIXES = ("300", "301")
-CHINEXT_LIMIT_REFORM_DATE = date(2020, 8, 24)
-RISK_WARNING_LIMIT_REFORM_DATE = date(2026, 7, 6)
-RISK_WARNING_NAME_PREFIXES = ("ST", "*ST")
 
 _BATCH_CHUNK_SIZE = 80
 _CAPITAL_CHANGE_BATCH_SIZE = 75
+_MONEY_FLOW_HISTORY_BATCH_SIZE = 40
+_OPENING_AUCTION_MAX_WORKERS = 8
 _KLINE_PAGE_SIZE = 800
+_ONE_MINUTE_BARS_PER_DAY = 240
 _ONE_MINUTE_MAX_PAGES = 30
 _ONE_MINUTE_WINDOW_CALENDAR_DAYS = 90
 _DAILY_MAX_PAGES = 200
@@ -60,9 +62,8 @@ _AFTER_HOURS_END_MINUTE = 15 * 60 + 30
 _AUCTION_SNAPSHOT_STATUS = 8
 _AFTER_HOURS_FIXED_STATUS = 5
 _SHARE_CHANGE_CATEGORIES = frozenset({2, 3, 5, 7, 8, 9, 10})
+_MONEY_FLOW_DAILY_MAX_CALENDAR_DAYS = 5
 _MONEY_FLOW_HISTORY_DAYS = 60
-_MONEY_FLOW_DAILY_MAX_AGE_DAYS = 15
-_MONEY_FLOW_HISTORY_MAX_AGE_DAYS = 120
 _MONEY_FLOW_DATE_KEY = "N001"
 _MONEY_FLOW_CODE_KEY = "N002"
 _MONEY_FLOW_MAIN_NET_KEY = "N004"
@@ -440,68 +441,229 @@ def _read_chunked_with_soft_fallback[T](
     return collected
 
 
+def _estimate_1m_initial_offset(now_date: date, trading_date: date) -> int:
+    calendar_days = max(0, (now_date - trading_date).days)
+    estimated_trading_days = max(0, int(calendar_days * 5 / 7) - 1)
+    return estimated_trading_days * _ONE_MINUTE_BARS_PER_DAY
+
+
+def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
 @dataclass
 class _OneMinuteAccumulator:
     trading_date: date
-    day_bars: list[HistoricalMinuteBar]
-    seen_starts: set[datetime]
-    seen_newer: bool = False
-    seen_older: bool = False
-    prev_close: Decimal | None = None
-    first_raw: Any = None
+    now_date: date
+    next_offset: int
+    bars_by_day: dict[date, dict[datetime, HistoricalMinuteBar]] = field(default_factory=dict)
+    first_raw_by_day: dict[date, Any] = field(default_factory=dict)
+    day_offset_bounds: dict[date, tuple[int, int]] = field(default_factory=dict)
+    fetched_ranges: list[tuple[int, int]] = field(default_factory=list)
+    fetched_offsets: set[int] = field(default_factory=set)
+    upper_empty_offset: int | None = None
     earliest_day: date | None = None
-    next_offset: int = 0
+
+    def _interval_days(self, lo: int, hi: int) -> list[date]:
+        return sorted(
+            day for day, (day_min, day_max) in self.day_offset_bounds.items() if day_min < hi and day_max >= lo
+        )
+
+    def _target_interval(self) -> tuple[tuple[int, int], list[date]] | None:
+        for lo, hi in self.fetched_ranges:
+            days = self._interval_days(lo, hi)
+            if not days:
+                continue
+            if self.trading_date in days:
+                return (lo, hi), days
+            if days[0] < self.trading_date < days[-1]:
+                return (lo, hi), days
+        return None
+
+    def is_resolved(self) -> bool:
+        hit = self._target_interval()
+        if hit is None:
+            return False
+        (lo, _hi), days = hit
+        if self.trading_date in self.bars_by_day:
+            has_older = days[0] < self.trading_date
+            has_newer_or_head = lo == 0 or days[-1] > self.trading_date
+            return has_older and has_newer_or_head
+        return days[0] < self.trading_date < days[-1]
 
     @property
     def exhausted_window(self) -> bool:
         return (
-            not self.day_bars
+            self.trading_date not in self.bars_by_day
             and self.earliest_day is not None
-            and ((self.earliest_day - self.trading_date).days > _ONE_MINUTE_WINDOW_CALENDAR_DAYS)
+            and (self.earliest_day - self.trading_date).days > _ONE_MINUTE_WINDOW_CALENDAR_DAYS
         )
 
-    def build(self, ident: Security, stamp_factory: Callable[[], Stamp]) -> HistoricalIntraday | None:
-        if not self.seen_older:
-            return None
-        if self.day_bars:
-            bars = tuple(reversed(self.day_bars))
-            prev_close = self.prev_close
-            if prev_close is None and self.first_raw is not None:
-                prev_close = milli_price(
-                    getattr(self.first_raw, "last_close_price_milli", None), None, price_tick(ident)
+    def _previous_close_for(self, day: date, days: list[date], ident: Security) -> Decimal | None:
+        older_days = [item for item in days if item < day]
+        if older_days:
+            prev_bars = self.bars_by_day.get(older_days[-1])
+            if prev_bars:
+                return prev_bars[max(prev_bars)].close
+        first_raw = self.first_raw_by_day.get(day)
+        if first_raw is not None:
+            return milli_price(getattr(first_raw, "last_close_price_milli", None), None, price_tick(ident))
+        return None
+
+    def _build_extra_days(self, ident: Security, stamp: Stamp) -> tuple[HistoricalIntraday, ...]:
+        extras: dict[date, HistoricalIntraday] = {}
+        for lo, hi in self.fetched_ranges:
+            days = self._interval_days(lo, hi)
+            if len(days) < 3:
+                continue
+            for day in days[1:-1]:
+                if day == self.trading_date or day >= self.now_date or day in extras:
+                    continue
+                day_map = self.bars_by_day.get(day)
+                if not day_map:
+                    continue
+                ordered = tuple(day_map[start] for start in sorted(day_map))
+                extras[day] = HistoricalIntraday(
+                    ident,
+                    day,
+                    stamp,
+                    "ohlc",
+                    self._previous_close_for(day, days, ident),
+                    ordered[0].open,
+                    ordered,
                 )
+        return tuple(extras[day] for day in sorted(extras))
+
+    def build(self, ident: Security, stamp_factory: Callable[[], Stamp]) -> HistoricalIntraday | None:
+        if not self.is_resolved():
+            return None
+        hit = self._target_interval()
+        assert hit is not None
+        _interval, days = hit
+        stamp = stamp_factory()
+        extra_days = self._build_extra_days(ident, stamp)
+        day_map = self.bars_by_day.get(self.trading_date)
+        prev_close = self._previous_close_for(self.trading_date, days, ident)
+        if day_map:
+            ordered = tuple(day_map[start] for start in sorted(day_map))
             return HistoricalIntraday(
                 ident,
                 self.trading_date,
-                stamp_factory(),
+                stamp,
                 "ohlc",
                 prev_close,
-                bars[0].open,
-                bars,
+                ordered[0].open,
+                ordered,
+                extra_days=extra_days,
             )
-        if self.seen_newer:
-            return HistoricalIntraday(ident, self.trading_date, stamp_factory(), "ohlc", self.prev_close, None, ())
-        return None
+        return HistoricalIntraday(
+            ident,
+            self.trading_date,
+            stamp,
+            "ohlc",
+            prev_close,
+            None,
+            (),
+            extra_days=extra_days,
+        )
+
+    def choose_next_offset(self) -> int | None:
+        if self.is_resolved() or self.exhausted_window:
+            return None
+        if not self.fetched_ranges:
+            if self.upper_empty_offset is None or self.upper_empty_offset == 0:
+                return None
+            candidate = 0 if self.upper_empty_offset <= _KLINE_PAGE_SIZE else self.upper_empty_offset // 2
+            return None if candidate in self.fetched_offsets else candidate
+
+        if self.trading_date in self.bars_by_day:
+            for idx, (lo, hi) in enumerate(self.fetched_ranges):
+                days = self._interval_days(lo, hi)
+                if self.trading_date not in days:
+                    continue
+                if days[0] >= self.trading_date:
+                    if self.upper_empty_offset is not None and hi >= self.upper_empty_offset:
+                        return None
+                    candidate = hi
+                else:
+                    if lo == 0:
+                        return None
+                    prev_hi = self.fetched_ranges[idx - 1][1] if idx > 0 else 0
+                    candidate = prev_hi if lo - prev_hi <= _KLINE_PAGE_SIZE else max(prev_hi, lo - _KLINE_PAGE_SIZE)
+                return None if candidate in self.fetched_offsets else candidate
+
+        newer_interval: tuple[int, int, date] | None = None
+        older_interval: tuple[int, int, date] | None = None
+        for lo, hi in self.fetched_ranges:
+            days = self._interval_days(lo, hi)
+            if not days:
+                continue
+            if days[0] > self.trading_date:
+                newer_interval = (lo, hi, days[0])
+            elif days[-1] < self.trading_date and older_interval is None:
+                older_interval = (lo, hi, days[-1])
+
+        if newer_interval is not None and older_interval is not None:
+            gap_lo = newer_interval[1]
+            gap_hi = older_interval[0]
+            if gap_lo >= gap_hi:
+                return None
+            gap = gap_hi - gap_lo
+            candidate = gap_lo if gap <= _KLINE_PAGE_SIZE else gap_lo + gap // 2
+        elif newer_interval is not None:
+            _lo, hi, oldest_day = newer_interval
+            if self.upper_empty_offset is not None and hi >= self.upper_empty_offset:
+                return None
+            cal_gap = (oldest_day - self.trading_date).days
+            est_gap_tdays = max(0, int(cal_gap * 5 / 7) - 1)
+            candidate = hi + est_gap_tdays * _ONE_MINUTE_BARS_PER_DAY
+            if self.upper_empty_offset is not None and candidate >= self.upper_empty_offset:
+                gap = self.upper_empty_offset - hi
+                candidate = hi if gap <= _KLINE_PAGE_SIZE else hi + gap // 2
+        elif older_interval is not None:
+            lo, _hi, newest_day = older_interval
+            if lo == 0:
+                return None
+            cal_gap = (self.trading_date - newest_day).days
+            est_back_bars = max(_KLINE_PAGE_SIZE, int(cal_gap * 5 / 7) * _ONE_MINUTE_BARS_PER_DAY)
+            candidate = max(0, lo - est_back_bars)
+        else:
+            return None
+        return None if candidate in self.fetched_offsets else candidate
 
 
 def _accumulate_1m_page(
     acc: _OneMinuteAccumulator,
     page: Any,
     *,
+    offset: int,
     ident: Security,
     now_bj: datetime,
     tick: Decimal,
     index_mode: bool,
 ) -> None:
-    offset = acc.next_offset
     check_identity(page, ident)
     bars_raw = page.bars
+    acc.fetched_offsets.add(offset)
     if not bars_raw:
+        acc.upper_empty_offset = offset if acc.upper_empty_offset is None else min(acc.upper_empty_offset, offset)
         return
     total = len(bars_raw)
     has_morning_close = _has_morning_close_on_date(bars_raw, now_bj.date())
+    page_seen_starts: set[datetime] = set()
     for idx, raw in enumerate(reversed(bars_raw)):
         pos = total - 1 - idx
+        bar_offset = offset + idx
         preceding_at = bars_raw[pos - 1].time.astimezone(BEIJING) if pos > 0 else None
         start, end = bar_interval(
             raw,
@@ -511,22 +673,26 @@ def _accumulate_1m_page(
             has_morning_close_on_day=has_morning_close,
             preceding_at=preceding_at,
         )
+        if start in page_seen_starts:
+            raise Rejected(Problem("read_failed", "1 分钟 K 线时间重复。", subject=ident))
+        page_seen_starts.add(start)
         bar_day = start.date()
-        acc.earliest_day = bar_day
-        if bar_day > acc.trading_date:
-            acc.seen_newer = True
-            continue
-        if bar_day == acc.trading_date:
-            if start in acc.seen_starts:
+        if acc.earliest_day is None or bar_day < acc.earliest_day:
+            acc.earliest_day = bar_day
+        day_map = acc.bars_by_day.setdefault(bar_day, {})
+        if start in day_map:
+            if not any(lo <= bar_offset < hi for lo, hi in acc.fetched_ranges):
                 raise Rejected(Problem("read_failed", "1 分钟 K 线时间重复。", subject=ident))
-            acc.seen_starts.add(start)
-            acc.day_bars.append(_historical_minute_bar(raw, start, end, tick, index_mode=index_mode))
-            acc.first_raw = raw
-            continue
-        acc.seen_older = True
-        acc.prev_close = milli_price(getattr(raw, "close_price_milli", None), getattr(raw, "close", None), tick)
-        break
-    acc.next_offset += len(bars_raw)
+        else:
+            day_map[start] = _historical_minute_bar(raw, start, end, tick, index_mode=index_mode)
+            if bar_day not in acc.first_raw_by_day or start == min(day_map):
+                acc.first_raw_by_day[bar_day] = raw
+        bounds = acc.day_offset_bounds.get(bar_day)
+        if bounds is None:
+            acc.day_offset_bounds[bar_day] = (bar_offset, bar_offset)
+        else:
+            acc.day_offset_bounds[bar_day] = (min(bounds[0], bar_offset), max(bounds[1], bar_offset))
+    acc.fetched_ranges = _merge_intervals([*acc.fetched_ranges, (offset, offset + total)])
 
 
 def _batch_pages_map(raw: Any, securities: tuple[Security, ...]) -> dict[Security, Any]:
@@ -632,16 +798,19 @@ def _read_intraday_1m_batches(
 ) -> tuple[dict[Security, HistoricalIntraday], dict[Security, Problem], list[Security]]:
     resolved: dict[Security, HistoricalIntraday] = {}
     failed: dict[Security, Problem] = {}
-    accs: dict[Security, _OneMinuteAccumulator] = {}
+    initial_offset = _estimate_1m_initial_offset(now_bj.date(), trading_date)
+    accs: dict[Security, _OneMinuteAccumulator] = {
+        sec: _OneMinuteAccumulator(trading_date=trading_date, now_date=now_bj.date(), next_offset=initial_offset)
+        for sec in securities
+    }
     minutes_only: set[Security] = set()
     pending = list(securities)
     for _ in range(_ONE_MINUTE_MAX_PAGES):
         if not pending:
             break
-        offsets = {sec: accs[sec].next_offset for sec in pending if sec in accs}
         grouped: dict[int, list[Security]] = {}
         for sec in pending:
-            grouped.setdefault(offsets.get(sec, 0), []).append(sec)
+            grouped.setdefault(accs[sec].next_offset, []).append(sec)
         pages: dict[Security, Any] = {}
         for offset, group in grouped.items():
             pages.update(
@@ -662,41 +831,30 @@ def _read_intraday_1m_batches(
         next_pending: list[Security] = []
         for sec in pending:
             budget.remaining()
-            acc = accs.get(sec)
-            if acc is None:
-                acc = _OneMinuteAccumulator(trading_date, [], set())
-                accs[sec] = acc
+            acc = accs[sec]
             try:
                 page = pages.get(sec)
                 if page is None:
                     minutes_only.add(sec)
                     continue
-                if not getattr(page, "bars", ()):
-                    check_identity(page, sec)
-                    built = acc.build(sec, stamp_factory)
-                    if built is not None:
-                        resolved[sec] = built
-                    else:
-                        minutes_only.add(sec)
-                    continue
                 _accumulate_1m_page(
                     acc,
                     page,
+                    offset=acc.next_offset,
                     ident=sec,
                     now_bj=now_bj,
                     tick=price_tick(sec),
                     index_mode=is_index_security(sec),
                 )
-                if acc.seen_older:
-                    built = acc.build(sec, stamp_factory)
-                    if built is not None:
-                        resolved[sec] = built
-                    else:
-                        minutes_only.add(sec)
+                built = acc.build(sec, stamp_factory)
+                if built is not None:
+                    resolved[sec] = built
                     continue
-                if acc.exhausted_window:
+                next_offset = acc.choose_next_offset()
+                if next_offset is None:
                     minutes_only.add(sec)
                     continue
+                acc.next_offset = next_offset
                 next_pending.append(sec)
             except Rejected as exc:
                 if exc.problem.code not in _MEMBER_REJECT_CODES:
@@ -889,20 +1047,43 @@ def _consume_daily_bars_page(
     *,
     security: Security,
     start_date: date,
-    end_date: date,
     tick: Decimal,
     index_mode: bool,
     duplicate_message: str,
 ) -> bool:
+    reached_before_start = False
     for raw in reversed(page.bars):
         day = _bar_date(raw)
         if day < start_date:
-            return True
-        if day <= end_date:
-            if day in collected:
-                raise Rejected(Problem("read_failed", duplicate_message, subject=security))
-            collected[day] = _historical_daily_bar(raw, day, tick, index_mode=index_mode)
-    return False
+            reached_before_start = True
+        if day in collected:
+            raise Rejected(Problem("read_failed", duplicate_message, subject=security))
+        collected[day] = _historical_daily_bar(raw, day, tick, index_mode=index_mode)
+    return reached_before_start
+
+
+def _build_daily_bars_result(
+    security: Security,
+    start_date: date,
+    end_date: date,
+    stamp_factory: Callable[[], Stamp],
+    collected: dict[date, HistoricalDailyBar],
+    *,
+    delisted: bool,
+    exhausted_start: bool,
+) -> HistoricalDailyBars:
+    ordered = tuple(collected[day] for day in sorted(collected))
+    actual_start = min(start_date, ordered[0].trading_date) if ordered else start_date
+    actual_end = max(end_date, ordered[-1].trading_date) if ordered else end_date
+    return HistoricalDailyBars(
+        security,
+        actual_start,
+        actual_end,
+        stamp_factory(),
+        ordered,
+        delisted=delisted,
+        exhausted_start=exhausted_start,
+    )
 
 
 def _read_delisted_daily_bars_batch(
@@ -943,16 +1124,23 @@ def _read_delisted_daily_bars_batch(
             page = pages.get(sec)
             if page is None:
                 if not delisted[sec]:
-                    result[sec] = HistoricalDailyBars(sec, start_date, end_date, stamp_factory(), (), delisted=False)
+                    result[sec] = _build_daily_bars_result(
+                        sec, start_date, end_date, stamp_factory, {}, delisted=False, exhausted_start=False
+                    )
                 else:
                     result[sec] = Problem("read_failed", "退市历史日线读取失败。", subject=sec)
                 continue
             try:
                 check_identity(page, sec)
                 if not page.bars:
-                    ordered = tuple(collected[sec][day] for day in sorted(collected[sec]))
-                    result[sec] = HistoricalDailyBars(
-                        sec, start_date, end_date, stamp_factory(), ordered, delisted=delisted[sec]
+                    result[sec] = _build_daily_bars_result(
+                        sec,
+                        start_date,
+                        end_date,
+                        stamp_factory,
+                        collected[sec],
+                        delisted=delisted[sec],
+                        exhausted_start=True,
                     )
                     continue
                 delisted[sec] = True
@@ -961,15 +1149,19 @@ def _read_delisted_daily_bars_batch(
                     collected[sec],
                     security=sec,
                     start_date=start_date,
-                    end_date=end_date,
                     tick=price_tick(sec),
                     index_mode=False,
                     duplicate_message="退市历史日线日期重复。",
                 )
                 if reached_before_start:
-                    ordered = tuple(collected[sec][day] for day in sorted(collected[sec]))
-                    result[sec] = HistoricalDailyBars(
-                        sec, start_date, end_date, stamp_factory(), ordered, delisted=True
+                    result[sec] = _build_daily_bars_result(
+                        sec,
+                        start_date,
+                        end_date,
+                        stamp_factory,
+                        collected[sec],
+                        delisted=True,
+                        exhausted_start=False,
                     )
                     continue
                 offsets[sec] += len(page.bars)
@@ -999,7 +1191,7 @@ def read_daily_bars_range(
     soft_errors: tuple[type[BaseException], ...],
 ) -> dict[Security, HistoricalDailyBars | Problem]:
     """
-    批量分页读取 `[start_date, end_date]` 闭区间不复权历史日线；无在市日线的普通 A 股批量回退退市历史日线。
+    批量分页无损读取不复权历史日线并保留已拉取分页内的全部有效日线；无在市日线的普通 A 股批量回退退市历史日线。
     """
     collected: dict[Security, dict[date, HistoricalDailyBar]] = {sec: {} for sec in securities}
     total_fetched: dict[Security, int] = dict.fromkeys(securities, 0)
@@ -1044,9 +1236,14 @@ def read_daily_bars_range(
                     if not collected[sec] and total_fetched[sec] == 0 and is_ordinary_stock(sec):
                         delisted_candidates.append(sec)
                     else:
-                        ordered = tuple(collected[sec][day] for day in sorted(collected[sec]))
-                        result[sec] = HistoricalDailyBars(
-                            sec, start_date, end_date, stamp_factory(), ordered, delisted=False
+                        result[sec] = _build_daily_bars_result(
+                            sec,
+                            start_date,
+                            end_date,
+                            stamp_factory,
+                            collected[sec],
+                            delisted=False,
+                            exhausted_start=True,
                         )
                     continue
                 total_fetched[sec] += len(page.bars)
@@ -1055,15 +1252,19 @@ def read_daily_bars_range(
                     collected[sec],
                     security=sec,
                     start_date=start_date,
-                    end_date=end_date,
                     tick=price_tick(sec),
                     index_mode=is_index_security(sec),
                     duplicate_message="历史日线日期重复。",
                 )
                 if reached_before_start:
-                    ordered = tuple(collected[sec][day] for day in sorted(collected[sec]))
-                    result[sec] = HistoricalDailyBars(
-                        sec, start_date, end_date, stamp_factory(), ordered, delisted=False
+                    result[sec] = _build_daily_bars_result(
+                        sec,
+                        start_date,
+                        end_date,
+                        stamp_factory,
+                        collected[sec],
+                        delisted=False,
+                        exhausted_start=False,
                     )
                     continue
                 offsets[sec] += len(page.bars)
@@ -1398,61 +1599,6 @@ def read_historical_trades(
     )
 
 
-def _historical_limit_eligible(security: Security, info: DirectoryInfo, trading_date: date) -> bool:
-    if not is_ordinary_stock(security) or info.ordinary_a_share is False:
-        return False
-    label = (info.name or "").strip().upper()
-    if label:
-        risk = label.startswith(RISK_WARNING_NAME_PREFIXES)
-        if "退" in label or (not risk and label.startswith("S")):
-            return False
-    if security.code.startswith(STAR_MARKET_CODE_PREFIX):
-        return True
-    if security.code.startswith(CHINEXT_CODE_PREFIXES):
-        return trading_date >= CHINEXT_LIMIT_REFORM_DATE
-    return trading_date >= RISK_WARNING_LIMIT_REFORM_DATE
-
-
-def _parse_historical_limit_row(row: Any, security: Security, trading_date: date) -> Prices:
-    if parse_date_value(getattr(row, "trade_date", None)) != trading_date:
-        return None, None
-    status = getattr(row, "limit_status", None)
-    if status is not None and status != "normal":
-        return None, None
-    row_name = getattr(row, "name", None)
-    if isinstance(row_name, str) and "退" in row_name:
-        return None, None
-    tick = price_tick(security)
-    upper = parse_positive_decimal(getattr(row, "limit_up_price", None), tick)
-    lower = parse_positive_decimal(getattr(row, "limit_down_price", None), tick)
-    if upper is None or lower is None or lower > upper:
-        return None, None
-    return upper, lower
-
-
-def _fetch_historical_limits_chunk(
-    chunk: tuple[Security, ...],
-    trading_date: date,
-    budget: Budget,
-) -> dict[Security, Prices]:
-    by_code = {symbol(sec): sec for sec in chunk}
-    codes = list(by_code)
-    table = budget.call(lambda client, codes=codes: client.helpers.daily_price_limits(codes, trade_date=trading_date))
-    rows = getattr(table, "rows", None)
-    if rows is None:
-        return {}
-    parsed: dict[Security, Prices] = {}
-    for row in rows:
-        raw_code = getattr(row, "full_code", None)
-        if not isinstance(raw_code, str):
-            continue
-        sec = by_code.get(raw_code.lower())
-        if sec is None:
-            continue
-        parsed[sec] = _parse_historical_limit_row(row, sec, trading_date)
-    return parsed
-
-
 def _fetch_share_changes_chunk(
     chunk: tuple[Security, ...],
     budget: Budget,
@@ -1475,134 +1621,17 @@ def _fetch_share_changes_chunk(
     return {}
 
 
-def _read_historical_opening_matches_chunk(
-    chunk: tuple[Security, ...],
-    trading_date: date,
-    budget: Budget,
-) -> dict[Security, Any]:
-    codes = [symbol(sec) for sec in chunk]
-    if len(chunk) == 1:
-        return {
-            chunk[0]: budget.call(lambda client, code=codes[0]: client.trades.opening_match_history(code, trading_date))
-        }
-    batch = budget.call(lambda client, codes=codes: client.trades.opening_match_history(codes, trading_date))
-    result: dict[Security, Any] = {}
-    for sec, code in zip(chunk, codes, strict=True):
-        result[sec] = batch.get(code) if isinstance(batch, dict) else None
-    return result
-
-
-def _parse_historical_opening_match(
-    security: Security,
-    tick: Any,
-    trading_date: date,
-) -> tuple[Decimal | None, int | None]:
-    if tick is None:
-        return None, None
-    if hasattr(tick, "exchange") and hasattr(tick, "code"):
-        check_identity(tick, security)
-    if getattr(tick, "event_kind", None) == "auction_snapshot":
-        return None, None
-    if getattr(tick, "status_raw", None) == _AUCTION_SNAPSHOT_STATUS:
-        return None, None
-    if getattr(tick, "time_minutes", None) != _OPENING_MATCH_MINUTE:
-        return None, None
-    trade_dt = getattr(tick, "trade_datetime", None)
-    tick_day = parse_date_value(getattr(tick, "trading_date", None))
-    if trade_dt is not None:
-        if not isinstance(trade_dt, datetime):
-            return None, None
-        local = trade_dt.astimezone(BEIJING) if trade_dt.tzinfo is not None else trade_dt
-        if local.date() != trading_date or local.hour * 60 + local.minute != _OPENING_MATCH_MINUTE:
-            return None, None
-    elif tick_day is not None:
-        if tick_day != trading_date:
-            return None, None
-    else:
-        return None, None
-    price = auction_price(security, tick)
-    volume = getattr(tick, "volume", None)
-    shares = volume * 100 if type(volume) is int and volume >= 0 else None
-    if price is None or shares is None:
-        return None, None
-    return price, shares
-
-
-def _read_historical_opening_unmatched(
-    security: Security,
-    trading_date: date,
-    now_bj: datetime,
-    budget: Budget,
-    *,
-    transport_errors: tuple[type[BaseException], ...],
-    soft_errors: tuple[type[BaseException], ...],
-) -> tuple[int | None, Decimal | None]:
-    if datetime.combine(trading_date, time(9, 25), BEIJING) > now_bj:
-        return None, None
-    code = symbol(security)
-    try:
-        series = budget.call(lambda client, code=code: client.auctions.series(code, date=trading_date))
-        if series is None:
-            return None, None
-        check_identity(series, security)
-        series_day = parse_date_value(getattr(series, "trading_date", None))
-        if series_day != trading_date:
-            return None, None
-        points = getattr(series, "points", None)
-        if points is None:
-            return None, None
-        max_seconds = (
-            now_bj.hour * 3600 + now_bj.minute * 60 + now_bj.second + 60 if trading_date == now_bj.date() else None
-        )
-        final_point = select_final_morning_auction_point(points, max_time_seconds=max_seconds)
-        if final_point is None:
-            return None, None
-        unmatched_lots = getattr(final_point, "unmatched_signed_raw", None)
-        if type(unmatched_lots) is not int:
-            return None, None
-        unmatched_shares = unmatched_lots * 100
-        if unmatched_lots == 0:
-            unmatched_amount: Decimal | None = Decimal(0)
-        else:
-            point_price = milli_price(
-                getattr(final_point, "price_milli", None),
-                getattr(final_point, "price", None),
-                price_tick(security),
-            )
-            unmatched_amount = (
-                point_price * Decimal(unmatched_lots) * 100 if point_price is not None and point_price > 0 else None
-            )
-        return unmatched_shares, unmatched_amount
-    except (Rejected, *transport_errors):
-        raise
-    except soft_errors:
-        budget.remaining()
-        return None, None
-
-
-def _log_money_flow_failure(operation: str, exc: BaseException) -> None:
-    error_code = exc.problem.code if isinstance(exc, Rejected) else type(exc).__name__
-    logger.warning(
-        "eltdx.money_flow_failed",
-        plugin_id="eltdx",
-        operation=operation,
-        error_code=error_code,
-    )
-
-
 def _fetch_money_flow_daily_chunk(
     chunk: tuple[Security, ...],
     budget: Budget,
 ) -> dict[Security, Any]:
     codes = [symbol(sec) for sec in chunk]
-    budget.remaining()
-    client = budget.client
     if len(chunk) == 1:
-        return {chunk[0]: client.money_flow.daily(codes[0])}
-    batch = client.money_flow.daily(codes)
-    budget.remaining()
+        raw = budget.call(lambda client, code=codes[0]: client.money_flow.daily(code))
+        return {chunk[0]: raw} if raw is not None else {}
+    batch = budget.call(lambda client, codes=codes: client.money_flow.daily(codes))
     by_full_code = index_batch_blocks(batch)
-    return {sec: by_full_code.get(code) for sec, code in zip(chunk, codes, strict=True)}
+    return {sec: block for sec, code in zip(chunk, codes, strict=True) if (block := by_full_code.get(code)) is not None}
 
 
 def _fetch_money_flow_history_chunk(
@@ -1610,56 +1639,16 @@ def _fetch_money_flow_history_chunk(
     budget: Budget,
 ) -> dict[Security, Any]:
     codes = [symbol(sec) for sec in chunk]
-    budget.remaining()
-    client = budget.client
     if len(chunk) == 1:
-        return {chunk[0]: client.money_flow.history(codes[0], days=_MONEY_FLOW_HISTORY_DAYS)}
-    batch = client.money_flow.history(codes, days=_MONEY_FLOW_HISTORY_DAYS)
-    budget.remaining()
-    result: dict[Security, Any] = {}
-    for sec, code in zip(chunk, codes, strict=True):
-        result[sec] = batch.get(code) if isinstance(batch, dict) else None
-    return result
+        raw = budget.call(lambda client, code=codes[0]: client.money_flow.history(code, days=_MONEY_FLOW_HISTORY_DAYS))
+        return {chunk[0]: raw} if raw is not None else {}
+    batch = budget.call(lambda client, codes=codes: client.money_flow.history(codes, days=_MONEY_FLOW_HISTORY_DAYS))
+    if not isinstance(batch, dict):
+        return {}
+    return {sec: series for sec, code in zip(chunk, codes, strict=True) if (series := batch.get(code)) is not None}
 
 
-def _collect_money_flow_isolated[T](
-    targets: tuple[Security, ...],
-    operation: str,
-    fetch: Callable[[tuple[Security, ...]], dict[Security, T]],
-    budget: Budget,
-    transport_errors: tuple[type[BaseException], ...],
-    soft_errors: tuple[type[BaseException], ...],
-) -> dict[Security, T]:
-    errors = (Rejected, *transport_errors, *soft_errors)
-    collected: dict[Security, T] = {}
-    for offset in range(0, len(targets), _BATCH_CHUNK_SIZE):
-        chunk = targets[offset : offset + _BATCH_CHUNK_SIZE]
-        try:
-            collected.update(fetch(chunk))
-            budget.repair_if_unhealthy(operation=operation)
-            budget.remaining()
-            continue
-        except errors as exc:
-            budget.repair_if_unhealthy(operation=operation)
-            budget.remaining()
-            if len(chunk) == 1:
-                _log_money_flow_failure(operation, exc)
-                continue
-        for sec in chunk:
-            try:
-                collected.update(fetch((sec,)))
-                budget.repair_if_unhealthy(operation=operation)
-                budget.remaining()
-            except errors as exc:
-                budget.repair_if_unhealthy(operation=operation)
-                budget.remaining()
-                _log_money_flow_failure(operation, exc)
-    return collected
-
-
-def _money_flow_from_daily(security: Security, trading_date: date, flow: Any) -> Decimal | None:
-    if flow is None:
-        return None
+def _parse_money_flow_daily_block(security: Security, flow: Any) -> dict[date, Decimal]:
     code = symbol(security)
     full = getattr(flow, "full_code", None)
     if isinstance(full, str):
@@ -1667,171 +1656,279 @@ def _money_flow_from_daily(security: Security, trading_date: date, flow: Any) ->
             raise ValueError("资金流证券身份不匹配。")
     else:
         check_identity(flow, security)
+    parsed: dict[date, Decimal] = {}
     for row in getattr(flow, "records", ()):
-        if parse_date_value(getattr(row, "date", None)) == trading_date:
-            return parse_finite_decimal(getattr(row, "main_net", None))
-    return None
+        day = parse_date_value(getattr(row, "date", None))
+        value = parse_finite_decimal(getattr(row, "main_net", None))
+        if day is not None and value is not None:
+            parsed[day] = value
+    return parsed
 
 
-def _money_flow_from_history(security: Security, trading_date: date, series: Any) -> Decimal | None:
-    if series is None:
-        return None
+def _parse_money_flow_history_series(security: Security, series: Any) -> dict[date, Decimal]:
     accepted_codes = {symbol(security), security.code}
     series_code = getattr(series, "code", None)
     if isinstance(series_code, str) and series_code.strip().lower() not in accepted_codes:
-        return None
-    for row in getattr(series, "rows", ()):
+        raise ValueError("历史资金流证券身份不匹配。")
+    rows = getattr(series, "rows", None)
+    if rows is None:
+        raise ValueError("历史资金流缺少行记录。")
+    parsed: dict[date, Decimal] = {}
+    for row in rows:
         if not isinstance(row, dict):
             continue
         row_code = row.get(_MONEY_FLOW_CODE_KEY)
         if isinstance(row_code, str) and row_code.strip() and row_code.strip().lower() not in accepted_codes:
             continue
-        if parse_date_value(row.get(_MONEY_FLOW_DATE_KEY)) == trading_date:
-            return parse_finite_decimal(row.get(_MONEY_FLOW_MAIN_NET_KEY))
-    return None
+        day = parse_date_value(row.get(_MONEY_FLOW_DATE_KEY))
+        value = parse_finite_decimal(row.get(_MONEY_FLOW_MAIN_NET_KEY))
+        if day is not None and value is not None:
+            parsed[day] = value
+    return parsed
 
 
-def read_historical_day_facts(
+def _build_money_flows_result(
+    security: Security,
+    start_date: date,
+    end_date: date,
+    stamp_factory: Callable[[], Stamp],
+    by_day: dict[date, Decimal],
+    *,
+    exhausted_start: bool,
+) -> HistoricalDailyMoneyFlows:
+    ordered = tuple(HistoricalDailyMoneyFlow(day, by_day[day]) for day in sorted(by_day))
+    actual_start = min(start_date, ordered[0].trading_date) if ordered else start_date
+    actual_end = max(end_date, ordered[-1].trading_date) if ordered else end_date
+    return HistoricalDailyMoneyFlows(
+        security,
+        actual_start,
+        actual_end,
+        stamp_factory(),
+        ordered,
+        exhausted_start=exhausted_start,
+    )
+
+
+def read_daily_money_flows(
     *,
     securities: tuple[Security, ...],
-    trading_date: date,
+    start_date: date,
+    end_date: date,
     now_bj: datetime,
-    load_directory_info: Callable[[Security, date, Budget], DirectoryInfo],
     stamp_factory: Callable[[], Stamp],
     budget: Budget,
     transport_errors: tuple[type[BaseException], ...],
     soft_errors: tuple[type[BaseException], ...],
-) -> dict[Security, HistoricalDayFacts | Problem]:
-    day = now_bj.date()
-    result: dict[Security, HistoricalDayFacts | Problem] = {}
-    directory_info: dict[Security, DirectoryInfo] = {}
-    valid_securities: list[Security] = []
-    for security in securities:
-        try:
-            directory_info[security] = load_directory_info(security, day, budget)
-        except DirectoryInvalid as exc:
-            result[security] = exc.problem
-            continue
-        valid_securities.append(security)
-
-    limit_eligible = tuple(
-        sec for sec in valid_securities if _historical_limit_eligible(sec, directory_info[sec], trading_date)
-    )
-    limits_map = (
-        _read_chunked_with_soft_fallback(
-            limit_eligible,
-            lambda chunk: _fetch_historical_limits_chunk(chunk, trading_date, budget),
-            budget=budget,
-            transport_errors=transport_errors,
-            soft_errors=soft_errors,
-        )
-        if limit_eligible
-        else {}
-    )
-
-    opening_after_cutoff = datetime.combine(trading_date, time(9, 25), BEIJING) > now_bj
-    auction_targets = tuple(sec for sec in valid_securities if not is_index_security(sec) and not opening_after_cutoff)
-    opening_matches = (
-        _read_chunked_with_soft_fallback(
-            auction_targets,
-            lambda chunk: _read_historical_opening_matches_chunk(chunk, trading_date, budget),
-            budget=budget,
-            transport_errors=transport_errors,
-            soft_errors=soft_errors,
-        )
-        if auction_targets
-        else {}
-    )
-
-    closed_money_flow_after_cutoff = datetime.combine(trading_date, time(15), BEIJING) > now_bj
-    flow_age_days = (day - trading_date).days
-    flow_targets: tuple[Security, ...] = ()
-    daily_flow_targets: tuple[Security, ...] = ()
-    if not closed_money_flow_after_cutoff and flow_age_days <= _MONEY_FLOW_HISTORY_MAX_AGE_DAYS:
-        flow_targets = tuple(sec for sec in valid_securities if is_ordinary_stock(sec))
-        if flow_age_days <= _MONEY_FLOW_DAILY_MAX_AGE_DAYS:
-            daily_flow_targets = flow_targets
-
-    daily_flows = _collect_money_flow_isolated(
-        daily_flow_targets,
-        "money_flow.daily",
-        lambda chunk: _fetch_money_flow_daily_chunk(chunk, budget),
-        budget,
-        transport_errors,
-        soft_errors,
-    )
-    resolved_flows: dict[Security, Decimal | None] = {}
-    history_need_list: list[Security] = []
-    for security in flow_targets:
-        value: Decimal | None = None
-        try:
-            value = _money_flow_from_daily(security, trading_date, daily_flows.get(security))
-        except (Rejected, *transport_errors):
-            raise
-        except soft_errors as exc:
-            budget.remaining()
-            _log_money_flow_failure("money_flow.daily", exc)
-        if value is not None:
-            resolved_flows[security] = value
+) -> dict[Security, HistoricalDailyMoneyFlows | Problem]:
+    """
+    批量无损读取日度主力资金净流入；非普通 A 股直接返回空序列且 `exhausted_start=True`，
+    近 5 个自然日内优先走 7709 `money_flow.daily`，未覆盖至 `start_date` 或更早日期走 7615 `money_flow.history(days=60)`。
+    """
+    result: dict[Security, HistoricalDailyMoneyFlows | Problem] = {}
+    targets: list[Security] = []
+    for sec in securities:
+        if is_ordinary_stock(sec):
+            targets.append(sec)
         else:
-            history_need_list.append(security)
+            result[sec] = HistoricalDailyMoneyFlows(
+                sec, start_date, end_date, stamp_factory(), (), exhausted_start=True
+            )
+    if not targets:
+        return result
 
-    history_flows = _collect_money_flow_isolated(
-        tuple(history_need_list),
-        "money_flow.history",
-        lambda chunk: _fetch_money_flow_history_chunk(chunk, budget),
-        budget,
-        transport_errors,
-        soft_errors,
-    )
-
-    for security in valid_securities:
-        upper, lower = limits_map.get(security, (None, None))
-        opening_price: Decimal | None = None
-        opening_shares: int | None = None
-        opening_unmatched: int | None = None
-        opening_unmatched_amount: Decimal | None = None
-        daily_flow: Decimal | None = None
-        if not is_index_security(security):
+    daily_parsed: dict[Security, dict[date, Decimal]] = {}
+    history_targets: list[Security] = []
+    if (now_bj.date() - start_date).days <= _MONEY_FLOW_DAILY_MAX_CALENDAR_DAYS:
+        daily_raw = _read_chunked_with_soft_fallback(
+            tuple(targets),
+            lambda chunk: _fetch_money_flow_daily_chunk(chunk, budget),
+            budget=budget,
+            transport_errors=transport_errors,
+            soft_errors=soft_errors,
+            chunk_size=_BATCH_CHUNK_SIZE,
+        )
+        for sec in targets:
+            budget.remaining()
+            block = daily_raw.get(sec)
+            if block is None:
+                history_targets.append(sec)
+                continue
             try:
-                opening_price, opening_shares = _parse_historical_opening_match(
-                    security, opening_matches.get(security), trading_date
-                )
+                rows = _parse_money_flow_daily_block(sec, block)
             except (Rejected, *transport_errors):
                 raise
             except soft_errors:
-                budget.remaining()
-            if not opening_after_cutoff:
-                opening_unmatched, opening_unmatched_amount = _read_historical_opening_unmatched(
-                    security,
-                    trading_date,
-                    now_bj,
-                    budget,
-                    transport_errors=transport_errors,
-                    soft_errors=soft_errors,
+                history_targets.append(sec)
+                continue
+            daily_parsed[sec] = rows
+            if rows and min(rows) <= start_date:
+                result[sec] = _build_money_flows_result(
+                    sec, start_date, end_date, stamp_factory, rows, exhausted_start=False
                 )
-            if security in resolved_flows:
-                daily_flow = resolved_flows[security]
-            elif security in history_flows:
-                try:
-                    daily_flow = _money_flow_from_history(security, trading_date, history_flows[security])
-                except (Rejected, *transport_errors):
-                    raise
-                except soft_errors as exc:
-                    budget.remaining()
-                    _log_money_flow_failure("money_flow.history", exc)
-        result[security] = HistoricalDayFacts(
-            security,
-            trading_date,
-            stamp_factory(),
-            upper_limit=upper,
-            lower_limit=lower,
-            total_shares=None,
-            circulating_shares=None,
-            opening_auction_price=opening_price,
-            opening_auction_shares=opening_shares,
-            opening_auction_unmatched_shares=opening_unmatched,
-            opening_auction_unmatched_amount=opening_unmatched_amount,
-            daily_main_net_inflow=daily_flow,
+            else:
+                history_targets.append(sec)
+    else:
+        history_targets = list(targets)
+
+    if history_targets:
+        history_raw = _read_chunked_with_soft_fallback(
+            tuple(history_targets),
+            lambda chunk: _fetch_money_flow_history_chunk(chunk, budget),
+            budget=budget,
+            transport_errors=transport_errors,
+            soft_errors=soft_errors,
+            chunk_size=_MONEY_FLOW_HISTORY_BATCH_SIZE,
         )
-    return result
+        for sec in history_targets:
+            budget.remaining()
+            series = history_raw.get(sec)
+            if series is None:
+                result[sec] = Problem("read_failed", "历史资金流响应为空。", subject=sec)
+                continue
+            try:
+                merged = _parse_money_flow_history_series(sec, series)
+            except Rejected as exc:
+                if exc.problem.code not in _MEMBER_REJECT_CODES:
+                    raise
+                result[sec] = replace(exc.problem, subject=exc.problem.subject or sec)
+                continue
+            except transport_errors:
+                raise
+            except soft_errors:
+                result[sec] = Problem("read_failed", "历史资金流解析失败。", subject=sec)
+                continue
+            if sec in daily_parsed:
+                merged.update(daily_parsed[sec])
+            exhausted_start = (not merged) or (min(merged) >= start_date)
+            result[sec] = _build_money_flows_result(
+                sec, start_date, end_date, stamp_factory, merged, exhausted_start=exhausted_start
+            )
+    return {sec: result[sec] for sec in securities}
+
+
+def _parse_opening_auction_series(
+    security: Security,
+    series: Any,
+    *,
+    trading_date: date,
+    now_bj: datetime,
+    stamp_factory: Callable[[], Stamp],
+) -> HistoricalOpeningAuction:
+    if series is None:
+        raise ValueError("开盘集合竞价响应为空。")
+    check_identity(series, security)
+    points = getattr(series, "points", None)
+    if points is None:
+        raise ValueError("开盘集合竞价明细缺少点位序列。")
+    series_day = parse_date_value(getattr(series, "trading_date", None))
+    if series_day is not None and series_day != trading_date:
+        raise ValueError("开盘集合竞价返回交易日与请求日期不符。")
+    if series_day is None and points:
+        raise ValueError("开盘集合竞价缺少交易日。")
+    max_seconds = (
+        now_bj.hour * 3600 + now_bj.minute * 60 + now_bj.second + 60 if trading_date == now_bj.date() else None
+    )
+    final_point = select_final_morning_auction_point(points, max_time_seconds=max_seconds)
+    if final_point is None:
+        return HistoricalOpeningAuction(security, trading_date, stamp_factory())
+    tick = price_tick(security)
+    price = milli_price(getattr(final_point, "price_milli", None), getattr(final_point, "price", None), tick)
+    matched_lots = getattr(final_point, "matched_volume", None)
+    if matched_lots is not None and (type(matched_lots) is not int or matched_lots < 0):
+        raise ValueError("开盘集合竞价匹配量格式无效。")
+    matched_shares = matched_lots * 100 if type(matched_lots) is int else None
+    unmatched_lots = getattr(final_point, "unmatched_signed_raw", None)
+    if unmatched_lots is not None and type(unmatched_lots) is not int:
+        raise ValueError("开盘集合竞价未匹配量格式无效。")
+    unmatched_shares = unmatched_lots * 100 if type(unmatched_lots) is int else None
+    unmatched_amount: Decimal | None = None
+    if unmatched_shares is not None:
+        if unmatched_shares == 0:
+            unmatched_amount = Decimal(0)
+        elif price is not None and price > 0:
+            unmatched_amount = price * Decimal(unmatched_shares)
+    return HistoricalOpeningAuction(
+        security,
+        trading_date,
+        stamp_factory(),
+        price=price,
+        matched_shares=matched_shares,
+        unmatched_shares=unmatched_shares,
+        unmatched_amount=unmatched_amount,
+    )
+
+
+def read_opening_auctions(
+    *,
+    securities: tuple[Security, ...],
+    trading_date: date,
+    now_bj: datetime,
+    stamp_factory: Callable[[], Stamp],
+    budget: Budget,
+    transport_errors: tuple[type[BaseException], ...],
+    soft_errors: tuple[type[BaseException], ...],
+) -> dict[Security, HistoricalOpeningAuction | Problem]:
+    """
+    通过 `auctions.series`（`0x056a`）并发读取指定历史交易日 09:25 开盘集合竞价价量及未匹配数据；
+    参考指数及 09:25 前直接返回合法空记录，单只软失败以 `Problem` 隔离，传输或超时故障整体抛 Rejected。
+    """
+    result: dict[Security, HistoricalOpeningAuction | Problem] = {}
+    before_open = datetime.combine(trading_date, time(9, 25), BEIJING) > now_bj
+    targets: list[Security] = []
+    for sec in securities:
+        if is_index_security(sec) or before_open:
+            result[sec] = HistoricalOpeningAuction(sec, trading_date, stamp_factory())
+        else:
+            targets.append(sec)
+    if not targets:
+        return result
+
+    abort = Event()
+
+    def fetch_one(sec: Security) -> HistoricalOpeningAuction | Problem:
+        if abort.is_set():
+            budget.remaining()
+            raise Rejected(Problem("read_failed", "上游数据读取失败。"))
+        code = symbol(sec)
+        try:
+            series = budget.call(lambda client, code=code: client.auctions.series(code, date=trading_date))
+            return _parse_opening_auction_series(
+                sec,
+                series,
+                trading_date=trading_date,
+                now_bj=now_bj,
+                stamp_factory=stamp_factory,
+            )
+        except Rejected:
+            abort.set()
+            raise
+        except transport_errors:
+            abort.set()
+            raise
+        except soft_errors:
+            budget.remaining()
+            return Problem("read_failed", "开盘集合竞价读取失败。", subject=sec)
+
+    if len(targets) == 1:
+        result[targets[0]] = fetch_one(targets[0])
+        return {sec: result[sec] for sec in securities}
+
+    workers = min(_OPENING_AUCTION_MAX_WORKERS, len(targets))
+    wrapped = logger.wrap(fetch_one)
+    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="eltdx-auction")
+    futures: dict[Security, Future[HistoricalOpeningAuction | Problem]] = {}
+    try:
+        for sec in targets:
+            budget.remaining()
+            futures[sec] = executor.submit(wrapped, sec)
+        for sec, future in futures.items():
+            result[sec] = future.result()
+    except BaseException:
+        abort.set()
+        for future in futures.values():
+            future.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
+    return {sec: result[sec] for sec in securities}

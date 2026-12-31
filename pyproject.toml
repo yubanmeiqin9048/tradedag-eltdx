@@ -33,7 +33,7 @@ name = "Eltdx 行情与选股"
 framework_version = 3
 
 [tool.tradedag.capabilities]
-market = 8
+market = 9
 sources = 3
 
 [tool.setuptools]

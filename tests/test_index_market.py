@@ -173,21 +173,14 @@ def test_unsupported_non_index_codes_still_rejected(bad: Security) -> None:
         plugin.close()
 
 
-def test_auction_and_closing_limits_still_reject_indices() -> None:
+def test_auction_still_rejects_indices() -> None:
     clock = Clock(datetime(2026, 11, 20, 10, 0, tzinfo=BEIJING))
     plugin, cap = open_capability(clock, sdk())
     try:
         with pytest.raises(Rejected) as caught:
             cap.auction(HS300, START.date(), "open", clock.now() + timedelta(seconds=30))
         assert caught.value.problem.code == "unsupported"
-        with pytest.raises(Rejected) as caught:
-            cap.closing_limits(
-                HS300,
-                (START.date(),),
-                (START.date(),),
-                clock.now(),
-                clock.now() + timedelta(seconds=30),
-            )
-        assert caught.value.problem.code == "unsupported"
+        assert not hasattr(cap, "closing_limits")
+        assert not hasattr(cap, "historical_day_facts")
     finally:
         plugin.close()

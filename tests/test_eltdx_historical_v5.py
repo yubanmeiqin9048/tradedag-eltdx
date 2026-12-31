@@ -243,15 +243,16 @@ def test_daily_bars_range_paginates_stops_early_and_uses_milli_prices() -> None:
         result = cap.daily_bars_range((STOCK,), start_d, end_d, END)[STOCK]
         assert isinstance(result, HistoricalDailyBars)
         assert result.security == STOCK
-        assert result.start_date == start_d
-        assert result.end_date == end_d
+        assert result.start_date == all_days[0]
+        assert result.end_date == all_days[-1]
         assert result.delisted is False
-        assert len(result.bars) == 11
-        assert [b.trading_date for b in result.bars] == all_days[395:406]
-        assert result.bars[0].open == Decimal("13.95")
-        assert result.bars[0].close == Decimal("14.20")
-        assert result.bars[0].volume_shares == Decimal("5050.0")
-        assert result.bars[0].amount == Decimal("51234.5")
+        assert result.exhausted_start is False
+        assert len(result.bars) == 1200
+        assert [b.trading_date for b in result.bars] == all_days
+        assert result.bars[395].open == Decimal("13.95")
+        assert result.bars[395].close == Decimal("14.20")
+        assert result.bars[395].volume_shares == Decimal("5050.0")
+        assert result.bars[395].amount == Decimal("51234.5")
         assert calls == [(0, 800, "none"), (800, 800, "none")]
         client.delisted_bars.get.assert_not_called()
     finally:
@@ -354,6 +355,7 @@ def test_short_intermediate_pages_under_800_continue_until_empty_page() -> None:
     try:
         daily = cap.daily_bars_range((STOCK,), date(2025, 3, 1), date(2025, 3, 5), END)[STOCK]
         assert isinstance(daily, HistoricalDailyBars)
+        assert daily.exhausted_start is True
         assert daily_starts == [0, 2, 4, 5]
         assert [b.trading_date for b in daily.bars] == [
             date(2025, 3, 1),
@@ -494,7 +496,10 @@ def test_daily_bars_range_falls_back_to_delisted_bars_for_ordinary_stock() -> No
         assert isinstance(result, HistoricalDailyBars)
         assert result.security == delisted_stock
         assert result.delisted is True
-        assert [b.trading_date for b in result.bars] == [date(2022, 6, 1), date(2022, 6, 2)]
+        assert result.exhausted_start is True
+        assert result.start_date == date(2022, 6, 1)
+        assert result.end_date == date(2022, 6, 10)
+        assert [b.trading_date for b in result.bars] == [date(2022, 6, 1), date(2022, 6, 2), date(2022, 6, 10)]
         assert result.bars[0].close == Decimal("1.23")
         assert result.bars[0].volume_shares == Decimal(30000)
         assert delisted_calls == [("sz000018", "day", 0, 800), ("sz000018", "day", 3, 800)]
@@ -505,6 +510,7 @@ def test_daily_bars_range_falls_back_to_delisted_bars_for_ordinary_stock() -> No
         assert isinstance(empty_res, HistoricalDailyBars)
         assert empty_res.bars == ()
         assert empty_res.delisted is False
+        assert empty_res.exhausted_start is True
 
         with pytest.raises(Rejected) as invalid_range:
             cap.daily_bars_range((delisted_stock,), date(2022, 6, 5), date(2022, 6, 1), END)
@@ -514,7 +520,7 @@ def test_daily_bars_range_falls_back_to_delisted_bars_for_ordinary_stock() -> No
         client.bars.get.return_value = Row(exchange="sh", code="510300", market_id=1, bars=[])
         etf_empty = cap.daily_bars_range((ETF,), date(2022, 6, 1), date(2022, 6, 5), END)[ETF]
         assert isinstance(etf_empty, HistoricalDailyBars)
-        assert etf_empty.bars == () and etf_empty.delisted is False
+        assert etf_empty.bars == () and etf_empty.delisted is False and etf_empty.exhausted_start is True
         client.delisted_bars.get.assert_not_called()
     finally:
         plugin.close()
@@ -581,7 +587,15 @@ def test_delisted_bars_paginates_stops_early_isolates_soft_miss_and_propagates_t
         assert isinstance(res, HistoricalDailyBars)
         assert starts == [0, 2]
         assert res.delisted is True
-        assert [b.trading_date for b in res.bars] == [date(2022, 6, 1), date(2022, 6, 6)]
+        assert res.exhausted_start is False
+        assert res.start_date == date(2022, 5, 31)
+        assert res.end_date == date(2022, 6, 7)
+        assert [b.trading_date for b in res.bars] == [
+            date(2022, 5, 31),
+            date(2022, 6, 1),
+            date(2022, 6, 6),
+            date(2022, 6, 7),
+        ]
 
         stop_between = Event()
         stop_starts: list[int] = []
@@ -784,7 +798,7 @@ def test_intraday_bars_stitches_target_day_split_across_multiple_1m_pages() -> N
     try:
         result = cap.intraday_bars((STOCK,), target_day, END)[STOCK]
         assert isinstance(result, HistoricalIntraday)
-        assert starts == [0, 800]
+        assert starts == [240]
         assert result.series_kind == "ohlc"
         assert result.previous_close == Decimal("9.91")
         assert result.open_price == Decimal("10.00")
@@ -792,6 +806,8 @@ def test_intraday_bars_stitches_target_day_split_across_multiple_1m_pages() -> N
         assert result.bars[0].start == datetime(2026, 11, 17, 9, 30, tzinfo=BEIJING)
         assert result.bars[-1].end == datetime(2026, 11, 17, 15, 0, tzinfo=BEIJING)
         assert [b.start for b in result.bars] == sorted(b.start for b in result.bars)
+        assert [extra.trading_date for extra in result.extra_days] == [date(2026, 11, 18)]
+        assert len(result.extra_days[0].bars) == 240
         client.minutes.history.assert_not_called()
     finally:
         plugin.close()
@@ -1059,12 +1075,8 @@ def test_market_v5_optional_stubs_follow_contract() -> None:
         assert trades_missing.value.problem.code == "missing_input"
         assert trades_missing.value.problem.subject == STOCK
 
-        facts = cap.historical_day_facts((STOCK, ETF, HS300), START.date(), END)
-        assert set(facts) == {STOCK, ETF, HS300}
-
-        with pytest.raises(Rejected) as unsupported:
-            cap.historical_day_facts((Security("SH", "510301"),), START.date(), END)
-        assert unsupported.value.problem.code == "unsupported"
+        assert not hasattr(cap, "historical_day_facts")
+        assert not hasattr(cap, "closing_limits")
     finally:
         plugin.close()
 
@@ -1367,7 +1379,6 @@ def test_intraday_bars_stops_early_on_exhausted_window_and_falls_back_to_minutes
         start = int(kwargs["start"]) if isinstance(kwargs["start"], int) else -1
         bar_calls.append((code, start))
         assert isinstance(code, str)
-        assert start == 0
         return Row(
             exchange=code[:2],
             code=code[2:],
@@ -1380,7 +1391,9 @@ def test_intraday_bars_stops_early_on_exhausted_window_and_falls_back_to_minutes
                     low_milli=9980,
                     close_milli=10020,
                 )
-            ],
+            ]
+            if start == 0
+            else [],
         )
 
     minute_calls: list[tuple[str | list[str], date]] = []
@@ -1407,7 +1420,7 @@ def test_intraday_bars_stops_early_on_exhausted_window_and_falls_back_to_minutes
         assert isinstance(entry, HistoricalIntraday)
         assert entry.series_kind == "tick_series"
         assert len(entry.bars) == 240
-        assert bar_calls == [("sz000001", 0)]
+        assert bar_calls[-1] == ("sz000001", 0)
         assert minute_calls == [("sz000001", target_day)]
     finally:
         plugin.close()
@@ -1639,10 +1652,16 @@ def test_daily_bars_range_batches_active_and_delisted_fallback_with_isolation() 
         res_soft = out[soft_miss]
         res_bad = out[bad_member]
         assert isinstance(res_active, HistoricalDailyBars) and res_active.delisted is False
-        assert [b.close for b in res_active.bars] == [Decimal("10.05")]
-        assert isinstance(res_da, HistoricalDailyBars) and res_da.delisted is True
-        assert isinstance(res_db, HistoricalDailyBars) and res_db.delisted is True
-        assert isinstance(res_soft, HistoricalDailyBars) and res_soft.delisted is False and res_soft.bars == ()
+        assert res_active.exhausted_start is False
+        assert [b.close for b in res_active.bars] == [Decimal("9.95"), Decimal("10.05")]
+        assert isinstance(res_da, HistoricalDailyBars) and res_da.delisted is True and res_da.exhausted_start is True
+        assert isinstance(res_db, HistoricalDailyBars) and res_db.delisted is True and res_db.exhausted_start is True
+        assert (
+            isinstance(res_soft, HistoricalDailyBars)
+            and res_soft.delisted is False
+            and res_soft.exhausted_start is False
+            and res_soft.bars == ()
+        )
         assert isinstance(res_bad, Problem) and res_bad.code == "read_failed" and res_bad.subject == bad_member
     finally:
         plugin.close()

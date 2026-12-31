@@ -999,70 +999,42 @@ def test_failed_main_pool_recycles_client_and_retries_successfully(caplog: pytes
     second.close.assert_called_once_with()
 
 
-def test_daily_price_limits_swallowing_failed_pool_recycles_and_retries() -> None:
-    trading_day = date(2026, 11, 19)
+def test_silent_failed_pool_post_call_recycles_and_retries() -> None:
     first = sdk()
     second = sdk()
     third = sdk()
     for client in (first, second, third):
         client.transport = Row(diagnostics=Row(state=Row(name="RUNNING")))
-        client.trades.opening_match_history.return_value = None
-        client.auctions.series.return_value = None
-        client.money_flow.daily.return_value = None
-        client.money_flow.history.return_value = None
 
-    def poison_silently(_codes: list[str], *, trade_date: date) -> Row:
+    def poison_silently(_codes: list[str], **_kwargs: object) -> list[Row]:
         first.transport.diagnostics.state = Row(name="FAILED")
-        return Row(
-            rows=(
-                Row(
-                    full_code="sz000001",
-                    trade_date=trade_date,
-                    name="平安银行",
-                    limit_status="missing_pre_close",
-                    limit_up_price=None,
-                    limit_down_price=None,
-                ),
-            )
-        )
+        return []
 
-    first.helpers.daily_price_limits.side_effect = poison_silently
-    second.helpers.daily_price_limits.return_value = Row(
-        rows=(
-            Row(
-                full_code="sz000001",
-                trade_date=trading_day,
-                name="平安银行",
-                limit_status="normal",
-                limit_up_price=11.0,
-                limit_down_price=9.0,
-            ),
-        )
-    )
+    first.quotes.get_snapshots.side_effect = poison_silently
+    second.quotes.get_snapshots.return_value = [record(last_price=11.0, pre_close_price=10.0, open_price=10.5)]
     created = iter([first, second, third])
     plugin, cap = open_capability(Clock(), client_factory=lambda: next(created))
     try:
-        facts = cap.historical_day_facts((STOCK,), trading_day, END)
-        entry = facts[STOCK]
-        assert not isinstance(entry, Problem)
-        assert entry.upper_limit == Decimal("11.00")
-        assert entry.lower_limit == Decimal("9.00")
-        assert first.helpers.daily_price_limits.call_count == 1
-        assert second.helpers.daily_price_limits.call_count == 1
+        quotes = cap.quotes((STOCK,), END, fields=("last",))
+        entry = quotes[STOCK]
+        assert isinstance(entry, Quote)
+        assert entry.last == Decimal("11.0")
+        assert first.quotes.get_snapshots.call_count == 1
+        assert second.quotes.get_snapshots.call_count == 1
         first.close.assert_called_once_with()
 
-        def poison_twice(_codes: list[str], *, trade_date: date) -> Row:
+        def poison_twice(_codes: list[str], **_kwargs: object) -> list[Row]:
             second.transport.diagnostics.state = Row(name="FAILED_CLOSED")
-            return Row(rows=())
+            return []
 
-        def poison_third(_codes: list[str], *, trade_date: date) -> Row:
+        def poison_third(_codes: list[str], **_kwargs: object) -> list[Row]:
             third.transport.diagnostics.state = Row(name="FAILED_CLOSED")
-            return Row(rows=())
+            return []
 
-        second.helpers.daily_price_limits.side_effect = poison_twice
-        third.helpers.daily_price_limits.side_effect = poison_third
+        second.quotes.get_snapshots.side_effect = poison_twice
+        third.quotes.get_snapshots.side_effect = poison_third
         with pytest.raises(Rejected) as rejected:
-            cap.historical_day_facts((STOCK,), trading_day, END)
+            cap.quotes((STOCK,), END, fields=("last",))
         assert rejected.value.problem.code == "read_failed"
     finally:
         plugin.close()

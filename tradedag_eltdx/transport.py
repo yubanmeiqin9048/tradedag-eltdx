@@ -124,16 +124,20 @@ class ClientSession:
         self._client: Any = initial
         self._errors = errors or EltdxErrorTypes()
         self._recyclable = recyclable
+        self._lock = Lock()
 
     def current(self) -> Any:
         """
         返回当前可用客户端实例；未创建时按工厂创建，检测到池失效时先执行自愈重建。
         """
-        if self._client is None:
-            self._client = self._factory()
-        else:
-            self.repair_if_unhealthy(operation="pre_call")
-        return self._client
+        with self._lock:
+            if self._client is None:
+                self._client = self._factory()
+            else:
+                self._repair_locked(operation="pre_call")
+                if self._client is None:
+                    self._client = self._factory()
+            return self._client
 
     def repair_if_unhealthy(self, *, operation: str = "pool") -> bool:
         """
@@ -142,6 +146,10 @@ class ClientSession:
         :param operation: 记录在脱敏日志中的触发阶段标识。
         :return: 是否执行了重建或子池复位动作。
         """
+        with self._lock:
+            return self._repair_locked(operation=operation)
+
+    def _repair_locked(self, *, operation: str) -> bool:
         client = self._client
         if client is None:
             return False
@@ -171,8 +179,9 @@ class ClientSession:
         """
         安全关闭当前托管客户端及全部子池；可重复调用且在底层池已失效时仍完成清理。
         """
-        client = self._client
-        self._client = None
+        with self._lock:
+            client = self._client
+            self._client = None
         if client is not None:
             _safe_close_client(client, self._errors.transport_errors)
 
