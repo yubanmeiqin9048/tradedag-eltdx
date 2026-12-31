@@ -4,7 +4,7 @@ from types import SimpleNamespace as Row
 
 import pytest
 from helpers import END, START, STOCK, Clock, bar, open_capability, record, sdk
-from tradedag_sdk import Quote, Rejected, Security
+from tradedag_sdk import Rejected, Security, SecurityFacts
 
 SESSIONS = tuple(date(2026, 11, n) for n in (11, 12, 13, 16, 17, 18, 19))
 DAY = SESSIONS[-1]
@@ -24,8 +24,11 @@ def _client(close=11):
 @pytest.mark.parametrize("close, expected", [(11, "sealed"), (10.99, "unsealed"), (9, "unsealed")])
 def test_closed_day_compares_unadjusted_cents_without_inventing_event_details(close, expected):
     client = _client(close)
-    client.quotes.get_snapshots.return_value = [record(pre_close_price=10)]
-    plugin, cap = open_capability(Clock(), client)
+    plugin, cap = open_capability(
+        Clock(),
+        client,
+        mac_reader=lambda secs, fields, budget: {STOCK: {"buy_price_limit": 11.0, "sell_price_limit": 9.0}},
+    )
     try:
         result = cap.closing_limits(STOCK, (DAY,), SESSIONS, START, END)
         assert result is not None and not result.complete_days
@@ -33,9 +36,9 @@ def test_closed_day_compares_unadjusted_cents_without_inventing_event_details(cl
         assert event.status == expected and event.broken_count is event.seal_amount is None
         (basis,) = result.stamp.limit_basis
         assert basis.trading_date == DAY and basis.previous_date == SESSIONS[-2]
-        quoted = cap.quotes((STOCK,), END, fields=("book", "upper_limit", "lower_limit"))[STOCK]
-        assert isinstance(quoted, Quote)
-        assert basis.upper_limit == quoted.upper_limit == Decimal("11.00")
+        facts = cap.facts((STOCK,), END, fields=("upper_limit", "lower_limit"))[STOCK]
+        assert isinstance(facts, SecurityFacts)
+        assert basis.upper_limit == facts.upper_limit == Decimal("11.00")
         assert basis.reference == 10 and basis.ratio_pct == 10 and not basis.adjusted
         assert client.bars.get.call_args.kwargs["adjust"] == "none"
     finally:

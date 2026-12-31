@@ -90,31 +90,49 @@ def test_each_quote_batch_records_its_own_receipt_timestamp_without_restamping()
         plugin.close()
 
 
-def test_quotes_reads_limits_only_when_requested_and_attaches_directory_failure() -> None:
+def test_quotes_skips_directory_and_facts_reads_mac_limits_only_when_requested() -> None:
     client = sdk()
-    plugin, cap = open_capability(Clock(), client)
+    mac_calls: list[tuple[tuple[Security, ...], tuple[str, ...]]] = []
+
+    def mac_reader(
+        secs: tuple[Security, ...], fields: tuple[str, ...], _budget: object
+    ) -> dict[Security, dict[str, float]]:
+        mac_calls.append((secs, fields))
+        return {sec: {"buy_price_limit": 8.8, "sell_price_limit": 7.2} for sec in secs}
+
+    plugin, cap = open_capability(Clock(), client, mac_reader=mac_reader)
     try:
         request = Security("SZ", "000001", name="旧名称")
         plain = cap.quotes((request,), END, fields=("last",))[STOCK]
-        assert isinstance(plain, Quote) and plain.upper_limit is None and plain.book_stamp is None
+        assert isinstance(plain, Quote) and plain.book_stamp is None
         assert plain.security.name is None
         client.codes.list.assert_not_called()
+        assert mac_calls == []
 
-        with_limits = cap.quotes((request,), END, fields=("upper_limit",))[STOCK]
-        assert isinstance(with_limits, Quote) and with_limits.upper_limit == Decimal("8.80")
-        assert with_limits.security.name == "普通股"
+        with_limits = cap.facts((request,), END, fields=("upper_limit", "lower_limit"))[STOCK]
+        assert isinstance(with_limits, SecurityFacts)
+        assert (with_limits.upper_limit, with_limits.lower_limit) == (Decimal("8.80"), Decimal("7.20"))
+        assert with_limits.problems == ()
+        assert mac_calls == [((STOCK,), ("limits",))]
+        client.codes.list.assert_not_called()
         client.quotes.get_depth.assert_not_called()
     finally:
         plugin.close()
 
+    def failing_mac(
+        _secs: tuple[Security, ...], _fields: tuple[str, ...], _budget: object
+    ) -> dict[Security, dict[str, float]]:
+        raise OSError("private")
+
     broken_client = sdk()
-    broken_client.codes.list.side_effect = OSError("private")
-    broken_plugin, broken_cap = open_capability(Clock(), broken_client)
+    broken_plugin, broken_cap = open_capability(Clock(), broken_client, mac_reader=failing_mac)
     try:
-        quote = broken_cap.quotes((STOCK,), END, fields=("upper_limit",))[STOCK]
-        assert isinstance(quote, Quote)
-        assert {p.field for p in quote.problems} == {"upper_limit", "lower_limit"}
-        assert all(p.code == "read_failed" for p in quote.problems)
+        facts = broken_cap.facts((STOCK,), END, fields=("name", "upper_limit", "lower_limit"))[STOCK]
+        assert isinstance(facts, SecurityFacts)
+        assert facts.security.name == "普通股"
+        assert facts.upper_limit is None and facts.lower_limit is None
+        assert {p.field for p in facts.problems} == {"upper_limit", "lower_limit"}
+        assert all(p.code == "read_failed" for p in facts.problems)
         broken_client.quotes.get_depth.assert_not_called()
     finally:
         broken_plugin.close()

@@ -4,7 +4,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from threading import Event, Thread, get_ident
 from types import SimpleNamespace as Row
-from unittest.mock import DEFAULT
+from unittest.mock import DEFAULT, Mock
 
 import pytest
 from eltdx.models import QuoteLevel, TradePage, TradeTick
@@ -399,7 +399,7 @@ def test_quote_native_responses_units_separate_stamps_and_single_retry() -> None
     clock = Clock()
     plugin, cap = open_capability(clock, client)
     try:
-        first = cap.quotes((STOCK,), END, fields=("book", "upper_limit", "lower_limit"))[STOCK]
+        first = cap.quotes((STOCK,), END, fields=("book",))[STOCK]
         assert isinstance(first, Quote)
         assert (first.last, first.open, first.previous_close, first.change_pct) == (
             Decimal("8.4"),
@@ -407,14 +407,13 @@ def test_quote_native_responses_units_separate_stamps_and_single_retry() -> None
             8,
             5,
         )
-        assert (first.upper_limit, first.lower_limit) == (Decimal("8.80"), Decimal("7.20"))
         assert [(b.rank, b.shares) for b in first.bids] == [(1, 112), (3, 100)]
         assert first.asks == () and first.book_stamp and first.stamp != first.book_stamp
         assert first.stamp.source_time is None and first.stamp.trading_date == START.date()
 
         client.quotes.get_snapshots.side_effect = OSError("private")
         with pytest.raises(Rejected) as exc:
-            cap.quotes((STOCK,), END, fields=("book", "upper_limit", "lower_limit"))
+            cap.quotes((STOCK,), END, fields=("book",))
         assert exc.value.problem.code == "read_failed" and "private" not in str(exc.value)
         assert client.quotes.get_snapshots.call_count == 3
     finally:
@@ -475,38 +474,59 @@ def test_auxiliary_facts_st_flag_and_legacy_suspension_bit() -> None:
 def test_depth_and_limit_outages_do_not_invent_levels_or_block_last_price() -> None:
     client = sdk()
     client.quotes.get_depth.side_effect = OSError("private")
-    client.codes.list.side_effect = ConnectionError("private")
-    plugin, cap = open_capability(Clock(), client)
+    plugin, cap = open_capability(Clock(), client, mac_reader=Mock(side_effect=ConnectionError("private")))
     try:
-        value = cap.quotes((STOCK,), END, fields=("book", "upper_limit", "lower_limit"))[STOCK]
+        value = cap.quotes((STOCK,), END, fields=("book",))[STOCK]
         assert isinstance(value, Quote)
-        assert value.last == Decimal("8.4") and value.upper_limit is value.lower_limit is None
+        assert value.last == Decimal("8.4")
         assert value.book_stamp is None and value.bids == value.asks == ()
-        assert {p.field for p in value.problems} == {"upper_limit", "lower_limit", "bids", "asks"}
+        assert {p.field for p in value.problems} == {"bids", "asks"}
+
+        facts = cap.facts((STOCK,), END, fields=("name", "upper_limit", "lower_limit"))[STOCK]
+        assert isinstance(facts, SecurityFacts)
+        assert facts.security.name == "普通股" and facts.upper_limit is facts.lower_limit is None
+        assert {p.field for p in facts.problems} == {"upper_limit", "lower_limit"}
     finally:
         plugin.close()
 
 
-@pytest.mark.parametrize("fails", [False, True])
-def test_cold_directory_read_does_not_expire_first_quote(fails: bool) -> None:
+def test_cold_etf_directory_read_does_not_expire_first_quote() -> None:
     client = sdk()
     clock = Clock()
+    etf = Security("SH", "510300")
 
     def directory(market: str, start: int = 0, limit: int = 1600) -> list[Row]:
         clock.at += timedelta(seconds=3)
-        if fails:
-            raise OSError("private")
-        return [] if start else [record(name="普通股", category="a_share")]
+        return (
+            []
+            if start
+            else [
+                Row(
+                    exchange="sh",
+                    code="510300",
+                    market_id=1,
+                    name="沪深300ETF",
+                    category="etf",
+                    multiple=100,
+                    decimal=3,
+                )
+            ]
+        )
 
     client.codes.list.side_effect = directory
+    client.quotes.get_snapshots.return_value = [
+        Row(exchange="sh", code="510300", market_id=1, last_price=3.8, pre_close_price=3.7, open_price=3.75)
+    ]
+    client.quotes.get_depth.return_value = Row(
+        records=[Row(exchange="sh", code="510300", market_id=1, buy_levels=[Row(price=3.8, volume=1)], sell_levels=[])]
+    )
     plugin, cap = open_capability(clock, client)
     try:
-        quote = cap.quotes((STOCK,), END, fields=("book", "upper_limit", "lower_limit"))[STOCK]
+        quote = cap.quotes((etf,), END, fields=("book",))[etf]
         assert isinstance(quote, Quote)
-        assert quote.last == Decimal("8.4") and quote.bids
+        assert quote.last == Decimal("3.8") and quote.bids
         assert quote.stamp.received_at == clock.now() == START + timedelta(seconds=6)
-        assert quote.upper_limit == (None if fails else Decimal("8.80"))
-        assert {p.field for p in quote.problems} == ({"upper_limit", "lower_limit"} if fails else set())
+        assert quote.problems == ()
         assert client.codes.list.call_count == 2
         client.quotes.get_snapshots.assert_called_once()
     finally:
@@ -516,16 +536,31 @@ def test_cold_directory_read_does_not_expire_first_quote(fails: bool) -> None:
 def test_directory_read_consumes_original_quote_deadline() -> None:
     client = sdk()
     clock = Clock()
+    etf = Security("SH", "510300")
 
     def directory(market: str, start: int = 0, limit: int = 1600) -> list[Row]:
         clock.at += timedelta(seconds=3)
-        return [] if start else [record(name="普通股", category="a_share")]
+        return (
+            []
+            if start
+            else [
+                Row(
+                    exchange="sh",
+                    code="510300",
+                    market_id=1,
+                    name="沪深300ETF",
+                    category="etf",
+                    multiple=100,
+                    decimal=3,
+                )
+            ]
+        )
 
     client.codes.list.side_effect = directory
     plugin, cap = open_capability(clock, client)
     try:
         with pytest.raises(Rejected) as exc:
-            cap.quotes((STOCK,), START + timedelta(seconds=5), fields=("book", "upper_limit", "lower_limit"))
+            cap.quotes((etf,), START + timedelta(seconds=5), fields=("book",))
         assert exc.value.problem.code == "timeout"
         client.quotes.get_snapshots.assert_not_called()
         client.quotes.get_depth.assert_not_called()
@@ -544,56 +579,48 @@ def test_security_directory_is_read_once_per_market_and_day_and_partial_reads_ar
     plugin, cap = open_capability(clock, client)
     try:
         client.codes.list.side_effect = [DEFAULT, OSError("private"), OSError("private")]
-        q_none = cap.quotes((STOCK,), END, fields=("book", "upper_limit", "lower_limit"))[STOCK]
-        assert isinstance(q_none, Quote) and q_none.upper_limit is None
+        with pytest.raises(Rejected) as exc:
+            cap.facts((STOCK,), END, fields=("name",))
+        assert exc.value.problem.code == "read_failed"
 
         client.codes.list.side_effect = lambda market, start=0, limit=1600: [] if start else DEFAULT
-        q_ok = cap.quotes((STOCK,), END, fields=("book", "upper_limit", "lower_limit"))[STOCK]
-        assert isinstance(q_ok, Quote) and q_ok.upper_limit == Decimal("8.80")
+        f_ok = cap.facts((STOCK,), END, fields=("name",))[STOCK]
+        assert isinstance(f_ok, SecurityFacts) and f_ok.security.name == "普通股"
         calls = client.codes.list.call_count
 
-        client.quotes.get_snapshots.return_value = [
-            Row(exchange="sz", code="000002", market_id=0, last_price=8.4, pre_close_price=8, open_price=8.08)
-        ]
-        client.quotes.get_depth.return_value = Row(
-            records=[Row(exchange="sz", code="000002", market_id=0, buy_levels=[], sell_levels=[])]
-        )
-        q_other = cap.quotes((other,), END, fields=("book", "upper_limit", "lower_limit"))[other]
-        assert isinstance(q_other, Quote) and q_other.upper_limit == Decimal("8.80")
+        f_other = cap.facts((other,), END, fields=("name",))[other]
+        assert isinstance(f_other, SecurityFacts) and f_other.security.name == "另一股"
         assert client.codes.list.call_count == calls
     finally:
         plugin.close()
 
 
 @pytest.mark.parametrize(
-    ("name", "code", "expected"),
+    ("code", "raw_limits", "expected"),
     [
-        ("普通股", "300001", (Decimal("9.60"), Decimal("6.40"))),
-        ("普通股", "688001", (Decimal("9.60"), Decimal("6.40"))),
-        ("*ST样本", "000001", (Decimal("8.80"), Decimal("7.20"))),
-        ("N新股", "000001", (None, None)),
-        ("C新股", "300001", (None, None)),
-        ("S佳通", "000001", (None, None)),
-        ("", "000001", (None, None)),
-        ("国华退", "000001", (None, None)),
-        ("退市熊猫", "000001", (None, None)),
-        ("天龙退", "000001", (None, None)),
+        ("300001", (9.6, 6.4), (Decimal("9.60"), Decimal("6.40"))),
+        ("688001", (9.6, 6.4), (Decimal("9.60"), Decimal("6.40"))),
+        ("000001", (8.8, 7.2), (Decimal("8.80"), Decimal("7.20"))),
+        ("600182", (10.48, 9.48), (Decimal("10.48"), Decimal("9.48"))),
+        ("301698", (0.0, 0.0), (None, None)),
+        ("688815", (0.0, 0.0), (None, None)),
     ],
 )
-def test_board_ratio_and_special_or_delisting_names_are_not_inferred(
-    name: str, code: str, expected: tuple[Decimal | None, Decimal | None]
+def test_ordinary_stock_facts_reads_mac_price_limits_with_cent_precision(
+    code: str,
+    raw_limits: tuple[float, float],
+    expected: tuple[Decimal | None, Decimal | None],
 ) -> None:
     client = sdk()
     security = Security("SH" if code.startswith("6") else "SZ", code)
-    identity = {"exchange": security.market.lower(), "code": code, "market_id": int(security.market == "SH")}
-    client.codes.list.return_value = [Row(**identity, name=name, category="a_share")]
-    client.quotes.get_snapshots.return_value = [Row(**identity, last_price=8.4, pre_close_price=8, open_price=8.08)]
-    client.quotes.get_depth.return_value = Row(records=[Row(**identity, buy_levels=[], sell_levels=[])])
-    plugin, cap = open_capability(Clock(), client)
+    mac_reader = Mock(return_value={security: {"buy_price_limit": raw_limits[0], "sell_price_limit": raw_limits[1]}})
+    plugin, cap = open_capability(Clock(), client, mac_reader=mac_reader)
     try:
-        q = cap.quotes((security,), END, fields=("book", "upper_limit", "lower_limit"))[security]
-        assert isinstance(q, Quote)
-        assert (q.upper_limit, q.lower_limit) == expected
+        facts = cap.facts((security,), END, fields=("upper_limit", "lower_limit"))[security]
+        assert isinstance(facts, SecurityFacts)
+        assert (facts.upper_limit, facts.lower_limit) == expected
+        assert facts.problems == ()
+        client.codes.list.assert_not_called()
     finally:
         plugin.close()
 
@@ -617,13 +644,13 @@ def test_pending_native_call_keeps_slot_across_endpoint_types_and_reuses_worker(
     cutoff = START + timedelta(milliseconds=120)
     try:
         for call in (
-            lambda sec, dl: cap.quotes((sec,), dl, fields=("book", "upper_limit", "lower_limit")),
+            lambda sec, dl: cap.quotes((sec,), dl, fields=("book",)),
             lambda sec, dl: cap.facts((sec,), dl, fields=("name", "ordinary_a_share", "st", "suspended")),
         ):
             with pytest.raises(Rejected) as exc:
                 call(STOCK, cutoff)
             assert exc.value.problem.code == "timeout"
-        assert entered.is_set() and client.codes.list.call_count == 2
+        assert entered.is_set() and client.codes.list.call_count == 0
         assert not client.quotes.legacy.called and not client.quotes.get_depth.called
     finally:
         release.set()
