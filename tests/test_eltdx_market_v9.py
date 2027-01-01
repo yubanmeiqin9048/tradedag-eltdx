@@ -2,6 +2,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 from threading import Barrier, Event, get_ident
 from types import SimpleNamespace as Row
+from unittest.mock import Mock
 
 import pytest
 from eltdx.exceptions import EltdxError, ResponseTimeoutError, TransportError
@@ -109,6 +110,20 @@ def _auction_series(
         limit_or_count_raw=len(points),
         points=points,
     )
+
+
+def test_historical_price_limits_use_sdk_default_without_upstream_reads() -> None:
+    client = sdk()
+    mac_reader = Mock()
+    plugin, cap = open_capability(Clock(), client, mac_reader=mac_reader)
+    try:
+        client.reset_mock()
+        assert not cap.supports_historical_price_limits
+        assert cap.historical_price_limits((STOCK, ETF), date(2026, 11, 19), END) == {}
+        assert client.mock_calls == []
+        mac_reader.assert_not_called()
+    finally:
+        plugin.close()
 
 
 def test_daily_bars_range_returns_lossless_bounds_and_exhausted_start_flags() -> None:
