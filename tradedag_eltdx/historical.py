@@ -88,9 +88,6 @@ def indexed_records(records: Any) -> dict[Security, Any]:
 
 
 def make_bar(raw: Any, start: datetime, end: datetime, complete: bool) -> Bar:
-    """
-    将上游 K 线记录转换为标准 `Bar`（手数乘以 100 换算为股/份，价格为零视为缺失）。
-    """
     opening, high, low, close = (number(getattr(raw, k, None), price=True) for k in ("open", "high", "low", "close"))
     lots = number(getattr(raw, "volume_lots", None))
     return Bar(
@@ -107,9 +104,6 @@ def make_bar(raw: Any, start: datetime, end: datetime, complete: bool) -> Bar:
 
 
 def block_full_code(block: Any) -> str | None:
-    """
-    提取批量响应块的小写 `full_code`；缺少时由 `exchange` 与 `code` 组合，无效则返回 None。
-    """
     full = getattr(block, "full_code", None)
     if isinstance(full, str) and full.strip():
         return full.strip().lower()
@@ -121,9 +115,6 @@ def block_full_code(block: Any) -> str | None:
 
 
 def index_batch_blocks(batch: Any) -> dict[str, Any]:
-    """
-    将包含 `blocks` 序列的上游批量响应按小写 `full_code`（或 `exchange`+`code`）建立索引。
-    """
     by_full_code: dict[str, Any] = {}
     for block in getattr(batch, "blocks", ()) or ():
         key = block_full_code(block)
@@ -993,9 +984,6 @@ def read_intraday_bars(
     transport_errors: tuple[type[BaseException], ...],
     soft_errors: tuple[type[BaseException], ...],
 ) -> dict[Security, HistoricalIntraday | Problem]:
-    """
-    批量读取指定交易日的升序 1 分钟历史序列，单元素调用传标量，成员级故障以 `Problem` 隔离。
-    """
     if (now_bj.date() - trading_date).days > _ONE_MINUTE_WINDOW_CALENDAR_DAYS:
         resolved, failed = _read_intraday_minutes_batches(
             securities,
@@ -1190,9 +1178,6 @@ def read_daily_bars_range(
     transport_errors: tuple[type[BaseException], ...],
     soft_errors: tuple[type[BaseException], ...],
 ) -> dict[Security, HistoricalDailyBars | Problem]:
-    """
-    批量分页无损读取不复权历史日线并保留已拉取分页内的全部有效日线；无在市日线的普通 A 股批量回退退市历史日线。
-    """
     collected: dict[Security, dict[date, HistoricalDailyBar]] = {sec: {} for sec in securities}
     total_fetched: dict[Security, int] = dict.fromkeys(securities, 0)
     offsets: dict[Security, int] = dict.fromkeys(securities, 0)
@@ -1307,9 +1292,6 @@ def read_histories(
     transport_errors: tuple[type[BaseException], ...],
     soft_errors: tuple[type[BaseException], ...],
 ) -> dict[Security, History | Problem]:
-    """
-    按 offset 与请求根数分组批量分页读取实际 K 线，保留进行中 K 线首页采集时点，单只不足返回 `history_short`。
-    """
     as_of_bj = as_of.astimezone(BEIJING)
     target = spec.window
     rows: dict[Security, list[Bar]] = {sec: [] for sec in securities}
@@ -1440,9 +1422,6 @@ def read_capital_changes(
     transport_errors: tuple[type[BaseException], ...],
     soft_errors: tuple[type[BaseException], ...],
 ) -> dict[Security, CapitalChanges | Problem]:
-    """
-    按每批最多 75 只（单只传标量）批量读取除权除息与股本变动记录；参考指数返回空集合。
-    """
     result: dict[Security, CapitalChanges | Problem] = {}
     targets: list[Security] = []
     for sec in securities:
@@ -1720,10 +1699,6 @@ def read_daily_money_flows(
     transport_errors: tuple[type[BaseException], ...],
     soft_errors: tuple[type[BaseException], ...],
 ) -> dict[Security, HistoricalDailyMoneyFlows | Problem]:
-    """
-    批量无损读取日度主力资金净流入；非普通 A 股直接返回空序列且 `exhausted_start=True`，
-    近 5 个自然日内优先走 7709 `money_flow.daily`，未覆盖至 `start_date` 或更早日期走 7615 `money_flow.history(days=60)`。
-    """
     result: dict[Security, HistoricalDailyMoneyFlows | Problem] = {}
     targets: list[Security] = []
     for sec in securities:
@@ -1868,10 +1843,6 @@ def read_opening_auctions(
     transport_errors: tuple[type[BaseException], ...],
     soft_errors: tuple[type[BaseException], ...],
 ) -> dict[Security, HistoricalOpeningAuction | Problem]:
-    """
-    通过 `auctions.series`（`0x056a`）并发读取指定历史交易日 09:25 开盘集合竞价价量及未匹配数据；
-    参考指数及 09:25 前直接返回合法空记录，单只软失败以 `Problem` 隔离，传输或超时故障整体抛 Rejected。
-    """
     result: dict[Security, HistoricalOpeningAuction | Problem] = {}
     before_open = datetime.combine(trading_date, time(9, 25), BEIJING) > now_bj
     targets: list[Security] = []

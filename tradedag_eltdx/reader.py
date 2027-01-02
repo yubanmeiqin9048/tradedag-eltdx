@@ -200,11 +200,6 @@ def _parse_price_limits(fields: dict[str, Any] | None, tick: Decimal) -> Prices:
 
 
 def native_mac_reader() -> MacQuoteReader:
-    """
-    惰性加载 MAC 自定义字段报价（0x122B），按每批最多 80 只证券读取标签位、实时 IOPV 与当日涨跌停价。
-
-    :return: 按证券列表、字段集合与预算查询 MAC 报价字段的函数。
-    """
     hosts = cycle(())
     current_host: str | None = None
 
@@ -264,11 +259,6 @@ def native_mac_reader() -> MacQuoteReader:
 
 
 def native_belong_board_reader() -> BelongBoardReader:
-    """
-    惰性加载 MAC 个股所属板块查询（0x1218），批量读取证券所属的行业、概念、风格、地区等板块名称集合。
-
-    :return: 按证券列表与预算查询所属板块名称集合的函数。
-    """
     hosts = cycle(())
     hosts_initialized = False
 

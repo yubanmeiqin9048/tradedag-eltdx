@@ -27,11 +27,6 @@ type BoardReader = Callable[[str, Budget], tuple[Security, ...]]
 
 
 def native_board_reader() -> BoardReader:
-    """
-    惰性加载 MAC 板块查询。读取稳定排序的证券身份和名称，核对分页报文中的总数。
-
-    :return: 按板块代码与读取预算查询候选名单的函数。
-    """
     from eltdx.mac import MacConnection, SortOrder, SortType, convert_board_code
     from eltdx.mac.bitmap import RESP_BITMAP_SIZE
     from eltdx.mac.commands import BoardMembersQuotesCmd

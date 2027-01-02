@@ -457,7 +457,7 @@ def test_auxiliary_facts_st_flag_and_legacy_suspension_bit() -> None:
             (0x0036, False),  # 深市非连续竞价间歇期低六位 0x36
             (0x0E4C, False),  # 连续竞价正常交易低六位 0x0c
             (0x164D, False),  # 连续竞价正常交易低六位 0x0d
-            (0x8000, False),  # 非停牌位 0x00
+            (0x8000, False),
         ):
             client.quotes.legacy.return_value = [record(trading_status_raw=status_raw)]
             entry = cap.facts((STOCK,), END, fields=("name", "ordinary_a_share", "st", "suspended"))[STOCK]
